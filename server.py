@@ -6,31 +6,45 @@
 # ///
 """Read-only MCP server for the current user's Saby (online.saby.ru) tasks.
 
-Auth is a login/password session: СБИС.Аутентифицировать on /auth/service/,
-then X-SBISSessionID on /service/?srv=1. The process caches that session and
-starts a new one only after HTTP 401 (or the same authorization wording).
+Auth is a login/password session: СБИС.Аутентифицировать on /auth/service/.
+If the cabinet asks for an SMS code, the next calls are
+СБИС.ОтправитьКодАутентификации and СБИС.ПодтвердитьВход, still on
+/auth/service/, with X-SBISSessionID set to the temporary session from that
+error. After confirmation the session id is sent on /service/?srv=1.
+The id is kept in memory and in a file under the user data directory, and a
+new login starts only after HTTP 401 (or the same authorization wording).
 
 Only the methods in READ_ONLY_METHODS are ever sent. Nothing here creates,
-edits, closes, or reassigns a task.
+edits, closes, or reassigns a task. The default transport is stdio. HTTP is
+optional and requires a bearer token.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import hmac
 import json
+import os
+import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Protocol
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import ToolAnnotations
 
 # Saby documents its servers as Moscow time, UTC+3, all year.
 SABY_TZ = timezone(timedelta(hours=3), name="UTC+3")
-USER_AGENT = "saby-tasks-mcp/0.1 (read-only)"
+USER_AGENT = "saby-tasks-mcp/0.2 (read-only)"
 DEFAULT_BASE_URL = "https://online.saby.ru"
 DEFAULT_TASK_DOC_TYPE = "СлужЗап"
 MAX_PAGES = 10
@@ -39,12 +53,35 @@ PAGE_SIZE = 50
 SUCCESS_STATE_CODE = "7"
 SUCCESS_STATE_NAME = "Выполнение завершено успешно"
 
+SEND_CODE_METHOD = "СБИС.ОтправитьКодАутентификации"
+CONFIRM_CODE_METHOD = "СБИС.ПодтвердитьВход"
+CONFIRM_MESSAGE = "Требуется подтверждение действия"
+# Help page classid {00000000-0000-0000-0000-1FA000001002}, compared case-folded.
+SMS_CLASS_MARK = "1fa000001002"
+MIN_HTTP_TOKEN_LEN = 32
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 8765
+MCP_HTTP_PATH = "/mcp"
+PLAIN_SESSION_PREFIX = b"saby-session-v1\n"
+DPAPI_SESSION_PREFIX = b"saby-session-dpapi-v1\n"
+# Current-user DPAPI. CRYPTPROTECT_LOCAL_MACHINE is intentionally not set.
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
 READ_ONLY_METHODS = frozenset(
     {
         "СБИС.Аутентифицировать",
+        SEND_CODE_METHOD,
+        CONFIRM_CODE_METHOD,
         "СБИС.СписокЗадач",
         "СБИС.ПрочитатьДокумент",
         "СБИС.СписокИзменений",
+    }
+)
+AUTH_METHODS = frozenset(
+    {
+        "СБИС.Аутентифицировать",
+        SEND_CODE_METHOD,
+        CONFIRM_CODE_METHOD,
     }
 )
 
@@ -88,6 +125,29 @@ class SabyAuthError(SabyError):
     """Login failed, or a dead session could not be replaced."""
 
 
+class SabyCodeRequired(SabyAuthError):
+    """Saby asked for an SMS code. The message tells the client to ask the user."""
+
+    def __init__(self, phone: str | None, *, sent: bool, detail: str | None = None) -> None:
+        where = phone.strip() if isinstance(phone, str) and phone.strip() else "the phone on the Saby account"
+        if sent:
+            lead = (
+                "Saby requires an SMS confirmation code before this call can run. "
+                f"A code was requested for {where}. Ask the user for those digits, then call "
+                "confirm_auth_code. Do not invent a code. To send the SMS again, call send_auth_code."
+            )
+        else:
+            lead = (
+                "Saby requires an SMS confirmation code before this call can run. "
+                f"The code goes to {where}, and the last attempt to send it did not succeed. "
+                "Call send_auth_code, ask the user for the digits, then call confirm_auth_code."
+            )
+        extra = f" {detail.strip()}" if isinstance(detail, str) and detail.strip() else ""
+        super().__init__(lead + extra)
+        self.phone = phone
+        self.sent = sent
+
+
 class SabyApiError(SabyError):
     """The service answered, and the answer is not a usable result."""
 
@@ -122,6 +182,292 @@ class UrllibTransport:
             return status, json.loads(text)
         except json.JSONDecodeError:
             return status, text
+
+
+def mask_phone(value: str) -> str:
+    """Keep Saby's own mask. Digits with no star get all but the last two hidden."""
+
+    text = value.strip()
+    if "*" in text or "•" in text:
+        return text
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) < 4:
+        return text
+    hidden = "*" * (len(digits) - 2) + digits[-2:]
+    return hidden
+
+
+def normalize_sms_code(code: str) -> str:
+    if not isinstance(code, str):
+        raise ValueError("code must be the digits from the SMS.")
+    digits = "".join(ch for ch in code if ch.isdigit())
+    leftover = [ch for ch in code if not ch.isdigit() and not ch.isspace() and ch not in "-"]
+    if leftover or not digits or len(digits) > 12:
+        raise ValueError("code must be the digits from the SMS.")
+    return digits
+
+
+def _as_dict(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _plain_bytes(data: bytes) -> bytes:
+    return data
+
+
+def dpapi_protect(data: bytes) -> bytes:
+    """CryptProtectData for the current Windows user. No machine scope, no prompt."""
+
+    return _dpapi(data, encrypt=True)
+
+
+def dpapi_unprotect(data: bytes) -> bytes:
+    return _dpapi(data, encrypt=False)
+
+
+def _dpapi(data: bytes, *, encrypt: bool) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    func = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
+    # Unprotect's second argument is an optional out-description pointer, not a string.
+    second = wintypes.LPCWSTR if encrypt else ctypes.c_void_p
+    func.argtypes = [
+        ctypes.POINTER(DATA_BLOB),
+        second,
+        ctypes.POINTER(DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(DATA_BLOB),
+    ]
+    func.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    buffer = ctypes.create_string_buffer(data, len(data))
+    blob_in = DATA_BLOB(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    blob_out = DATA_BLOB()
+    ok = func(
+        ctypes.byref(blob_in),
+        "saby-tasks-mcp session" if encrypt else None,
+        None,
+        None,
+        None,
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(blob_out),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        action = "protect" if encrypt else "unprotect"
+        raise OSError(err, f"DPAPI {action} failed (winerror {err})")
+    try:
+        return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(blob_out.pbData, ctypes.c_void_p))
+
+
+@dataclass
+class PendingAuth:
+    identifier: str
+    session_id: str
+    phone: str | None
+    message: str | None
+    code_sent: bool = False
+
+
+class SessionStore:
+    """Session id on disk. Windows uses DPAPI; other systems use mode 0600."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        protect: Callable[[bytes], bytes] | None = None,
+        unprotect: Callable[[bytes], bytes] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        if (protect is None) != (unprotect is None):
+            raise ValueError("protect and unprotect are set together.")
+        if protect is not None and unprotect is not None:
+            self._protect = protect
+            self._unprotect = unprotect
+            self._prefix = DPAPI_SESSION_PREFIX
+        elif sys.platform == "win32":
+            self._protect = dpapi_protect
+            self._unprotect = dpapi_unprotect
+            self._prefix = DPAPI_SESSION_PREFIX
+        else:
+            self._protect = _plain_bytes
+            self._unprotect = _plain_bytes
+            self._prefix = PLAIN_SESSION_PREFIX
+
+    def load(self) -> str | None:
+        if not self.path.is_file():
+            return None
+        try:
+            raw = self.path.read_bytes()
+        except OSError as exc:
+            raise SabyAuthError(f"Could not read the session file {self.path}.") from exc
+        if raw.startswith(DPAPI_SESSION_PREFIX):
+            blob = raw[len(DPAPI_SESSION_PREFIX) :]
+            if sys.platform != "win32" and self._prefix != DPAPI_SESSION_PREFIX:
+                raise SabyAuthError(
+                    f"The session file {self.path} is protected with Windows DPAPI. "
+                    "This process cannot read it."
+                )
+            try:
+                data = self._unprotect(blob)
+            except OSError as exc:
+                raise SabyAuthError(f"Could not decrypt the session file {self.path}.") from exc
+        elif raw.startswith(PLAIN_SESSION_PREFIX):
+            data = raw[len(PLAIN_SESSION_PREFIX) :]
+        else:
+            return None
+        try:
+            text = data.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None
+        if not text or any(ch in text for ch in "\r\n\x00") or len(text) > 4096:
+            return None
+        return text
+
+    def save(self, session_id: str) -> None:
+        text = session_id.strip()
+        if not text or any(ch in text for ch in "\r\n\x00") or len(text) > 4096:
+            raise SabyApiError("Refused to store a session id with this shape.")
+        parent = self.path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix" and parent.name == "saby-tasks-mcp":
+            os.chmod(parent, 0o700)
+        payload = self._prefix + self._protect(text.encode("utf-8"))
+        fd, tmp_name = tempfile.mkstemp(prefix=".session-", dir=parent)
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("session file write returned no bytes")
+                view = view[written:]
+            os.fsync(fd)
+        except Exception:
+            os.close(fd)
+            os.unlink(tmp_name)
+            raise
+        os.close(fd)
+        os.chmod(tmp_name, 0o600)
+        try:
+            os.replace(tmp_name, self.path)
+        except Exception:
+            os.unlink(tmp_name)
+            raise
+        os.chmod(self.path, 0o600)
+        if os.name == "posix" and self.path.stat().st_mode & 0o077:
+            self.path.unlink()
+            raise SabyApiError(
+                f"Refused to keep {self.path} because permissions were wider than the owner."
+            )
+
+    def clear(self) -> None:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return
+
+
+def default_session_path(
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+    home: Path | None = None,
+) -> Path:
+    current = os.environ if env is None else env
+    system = sys.platform if platform is None else platform
+    root = Path.home() if home is None else home
+    if system == "win32":
+        base = (current.get("LOCALAPPDATA") or current.get("APPDATA") or "").strip()
+        directory = Path(base) if base else root / "AppData" / "Local"
+        return directory / "saby-tasks-mcp" / "session"
+    if system == "darwin":
+        return root / "Library" / "Application Support" / "saby-tasks-mcp" / "session"
+    xdg = (current.get("XDG_DATA_HOME") or "").strip()
+    directory = Path(xdg).expanduser() if xdg else root / ".local" / "share"
+    return directory / "saby-tasks-mcp" / "session"
+
+
+def session_file_from_env(env: Mapping[str, str] | None = None) -> Path:
+    current = os.environ if env is None else env
+    raw = (current.get("SABY_SESSION_FILE") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return default_session_path(current)
+
+
+def load_dotenv(path: Path, env: MutableMapping[str, str]) -> None:
+    """Fill empty keys from a .env file. Existing non-empty values stay."""
+
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or not all(ch.isalnum() or ch == "_" for ch in key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if env.get(key):
+            continue
+        env[key] = value
+
+
+def dotenv_candidates(
+    env: Mapping[str, str] | None = None,
+    *,
+    cwd: Path | None = None,
+) -> list[Path]:
+    current = os.environ if env is None else env
+    here = Path.cwd() if cwd is None else cwd
+    found: list[Path] = []
+    explicit = (current.get("SABY_ENV_FILE") or "").strip()
+    if explicit:
+        found.append(Path(explicit).expanduser())
+    found.append(here / ".env")
+    found.append(Path(__file__).resolve().parent / ".env")
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in found:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique
+
+
+def apply_dotenv(paths: list[Path], env: MutableMapping[str, str]) -> None:
+    for path in paths:
+        load_dotenv(path, env)
 
 
 class SabyConfig:
@@ -512,16 +858,92 @@ def event_moment(event: Mapping[str, Any]) -> datetime | None:
 
 
 class SabyClient:
-    def __init__(self, config: SabyConfig, transport: Transport | None = None) -> None:
+    def __init__(
+        self,
+        config: SabyConfig,
+        transport: Transport | None = None,
+        session_store: SessionStore | None = None,
+    ) -> None:
         self.config = config
         self.transport = transport or UrllibTransport()
         self.session_id: str | None = None
+        self.pending: PendingAuth | None = None
+        self._store = session_store
         self._ids = 0
         self._lock = threading.Lock()
+        if session_store is not None:
+            loaded = session_store.load()
+            if loaded:
+                self.session_id = loaded
+
+    def auth_status(self) -> dict[str, Any]:
+        """Local view only. This does not call Saby and does not send an SMS."""
+
+        with self._lock:
+            if self.session_id:
+                return {"logged_in": True, "code_required": False, "phone": None, "code_sent": False}
+            if self.pending is not None:
+                return {
+                    "logged_in": False,
+                    "code_required": True,
+                    "phone": self.pending.phone,
+                    "message": self.pending.message,
+                    "code_sent": self.pending.code_sent,
+                }
+            return {"logged_in": False, "code_required": False, "phone": None, "code_sent": False}
+
+    def send_auth_code(self) -> dict[str, Any]:
+        with self._lock:
+            if self.pending is None:
+                try:
+                    self._login(send_code=True)
+                except SabyCodeRequired:
+                    if self.pending is not None and self.pending.code_sent:
+                        return self._pending_view()
+                    raise
+                return {
+                    "ok": True,
+                    "logged_in": True,
+                    "code_required": False,
+                    "phone": None,
+                    "sent": False,
+                }
+            self._resend()
+            return self._pending_view()
+
+    def confirm_auth_code(self, code: str) -> dict[str, Any]:
+        digits = normalize_sms_code(code)
+        with self._lock:
+            if self.pending is None:
+                if self.session_id:
+                    return {"ok": True, "logged_in": True, "code_required": False}
+                raise SabyAuthError(
+                    "No SMS confirmation is waiting. Call send_auth_code, ask the user for the code, "
+                    "then call confirm_auth_code."
+                )
+            status, payload = self._post(
+                CONFIRM_CODE_METHOD,
+                {"Идентификатор": self.pending.identifier, "Код": digits},
+                session_id=self.pending.session_id,
+            )
+            try:
+                result = self._result_or_raise(status, payload)
+            except SabyError as exc:
+                text = self._scrub(str(exc), extra=(digits,))
+                raise SabyAuthError(
+                    "Saby rejected the confirmation code. Ask the user for the digits from the latest SMS, "
+                    "or call send_auth_code to send a new one. " + text
+                ) from exc
+            if isinstance(result, str) and result.strip():
+                chosen = result.strip()
+            else:
+                chosen = self.pending.session_id
+            self._adopt_session(chosen)
+            return {"ok": True, "logged_in": True, "code_required": False}
 
     def call(self, method: str, params: dict[str, Any]) -> Any:
         with self._lock:
-            return self._call_locked(method, params, auth=False, retried=False)
+            return self._call_locked(method, params, retried=False)
 
     def list_my_tasks(self, status: str | None = None, limit: int = 20) -> dict[str, Any]:
         kept_limit = check_limit(limit)
@@ -681,26 +1103,33 @@ class SabyClient:
             "caveat": COMPLETED_CAVEAT,
         }
 
-    def _call_locked(self, method: str, params: dict[str, Any], *, auth: bool, retried: bool) -> Any:
-        if method not in READ_ONLY_METHODS:
-            allowed = ", ".join(sorted(READ_ONLY_METHODS))
-            raise SabyApiError(f"Refused method {method}. This server only calls: {allowed}.")
-        if not auth and not self.session_id:
-            self._authenticate()
-        status, payload = self._post(method, params, auth=auth)
+    def _call_locked(self, method: str, params: dict[str, Any], *, retried: bool) -> Any:
+        self._ensure_allowed(method)
+        if method in AUTH_METHODS:
+            raise SabyApiError(
+                f"Refused method {method} on the task call path. "
+                "SMS login goes through auth_status, send_auth_code, and confirm_auth_code."
+            )
+        if not self.session_id and self.pending is not None:
+            raise self._code_required_error()
+        if not self.session_id:
+            self._login(send_code=True)
+        status, payload = self._post(method, params, session_id=self.session_id)
+        if self._take_challenge(status, payload):
+            raise self._code_required_error()
         expired = self._session_expired(status, payload)
-        if not auth and expired and not retried:
-            self.session_id = None
-            self._authenticate()
-            return self._call_locked(method, params, auth=False, retried=True)
-        if not auth and expired and retried:
+        if expired and not retried:
+            self._drop_session()
+            self._login(send_code=True)
+            return self._call_locked(method, params, retried=True)
+        if expired and retried:
             raise SabyAuthError(
                 "Saby rejected the session and a new login did not help. "
                 + self._error_text(payload)
             )
-        return self._unwrap(status, payload, auth=auth)
+        return self._unwrap(status, payload, auth=False)
 
-    def _authenticate(self) -> None:
+    def _login(self, *, send_code: bool) -> None:
         login = self.config.login
         password = self.config.password
         if not login or not password:
@@ -711,18 +1140,48 @@ class SabyClient:
         parameter: dict[str, str] = {"Логин": login, "Пароль": password}
         if self.config.account:
             parameter["НомерАккаунта"] = self.config.account
-        status, payload = self._post(
-            "СБИС.Аутентифицировать", {"Параметр": parameter}, auth=True
+        _status, payload = self._post(
+            "СБИС.Аутентифицировать",
+            {"Параметр": parameter},
+            session_id=None,
         )
-        result = self._unwrap(status, payload, auth=True)
+        challenge = self._challenge_from(payload)
+        if challenge is not None:
+            self.session_id = None
+            self.pending = challenge
+            if send_code:
+                try:
+                    self._resend()
+                except SabyError as exc:
+                    raise self._code_required_error(sent=False, detail=str(exc)) from exc
+            raise self._code_required_error(sent=bool(self.pending and self.pending.code_sent))
+        result = self._unwrap(_status, payload, auth=True)
         if not isinstance(result, str) or not result.strip():
             raise SabyAuthError(
                 "Saby authentication did not return a session id string. "
                 f"Result type: {type(result).__name__}."
             )
-        self.session_id = result.strip()
+        self._adopt_session(result.strip())
 
-    def _post(self, method: str, params: dict[str, Any], *, auth: bool) -> tuple[int, Any]:
+    def _resend(self) -> None:
+        pending = self.pending
+        if pending is None:
+            raise SabyAuthError("No SMS confirmation is waiting.")
+        status, payload = self._post(
+            SEND_CODE_METHOD,
+            {"Идентификатор": pending.identifier},
+            session_id=pending.session_id,
+        )
+        result = self._result_or_raise(status, payload)
+        if not isinstance(result, str) or not result.strip():
+            raise SabyApiError("Saby did not return a new confirmation id after sending the SMS code.")
+        pending.identifier = result.strip()
+        pending.code_sent = True
+
+    def _post(
+        self, method: str, params: dict[str, Any], *, session_id: str | None
+    ) -> tuple[int, Any]:
+        self._ensure_allowed(method)
         self._ids += 1
         body = {"jsonrpc": "2.0", "method": method, "params": params, "id": self._ids}
         headers = {
@@ -730,15 +1189,144 @@ class SabyClient:
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
         }
-        if not auth and self.session_id:
-            headers["X-SBISSessionID"] = self.session_id
-        url = self.config.auth_url if auth or method == "СБИС.Аутентифицировать" else self.config.service_url
+        if session_id:
+            headers["X-SBISSessionID"] = session_id
+        url = self.config.auth_url if method in AUTH_METHODS else self.config.service_url
         try:
             return self.transport.post(url, body, headers)
         except SabyError:
             raise
         except Exception as exc:
             raise SabyApiError(f"Could not reach Saby: {exc}") from exc
+
+    def _ensure_allowed(self, method: str) -> None:
+        if method not in READ_ONLY_METHODS:
+            allowed = ", ".join(sorted(READ_ONLY_METHODS))
+            raise SabyApiError(f"Refused method {method}. This server only calls: {allowed}.")
+
+    def _take_challenge(self, status: int, payload: Any) -> bool:
+        """If a task response is actually an SMS challenge, remember it and send the code."""
+
+        del status
+        challenge = self._challenge_from(payload)
+        if challenge is None:
+            return False
+        self._drop_session()
+        self.pending = challenge
+        try:
+            self._resend()
+        except SabyError as exc:
+            raise self._code_required_error(sent=False, detail=str(exc)) from exc
+        return True
+
+    def _challenge_from(self, payload: Any) -> PendingAuth | None:
+        if not isinstance(payload, dict) or not isinstance(payload.get("error"), dict):
+            return None
+        error = payload["error"]
+        data = _as_dict(error.get("data")) or {}
+        info = _as_dict(data.get("addinfo"))
+        message = str(error.get("message") or "").strip()
+        classid = str(data.get("classid") or data.get("classId") or "").casefold()
+        looks = message == CONFIRM_MESSAGE or SMS_CLASS_MARK in classid
+        identifier = info.get("Идентификатор") if info else None
+        session_id = None
+        if info:
+            session_id = info.get("ИдентификаторСессии")
+            if not isinstance(session_id, str) or not session_id.strip():
+                session_id = info.get("SessionID")
+        usable = (
+            isinstance(identifier, str)
+            and bool(identifier.strip())
+            and isinstance(session_id, str)
+            and bool(session_id.strip())
+        )
+        if not looks and not (error.get("code") == -32000 and usable):
+            return None
+        if info is None or not usable:
+            raise SabyAuthError(
+                "Saby asked for an SMS confirmation, but the response had no confirmation id and session id."
+            )
+        assert info is not None
+        assert isinstance(identifier, str)
+        assert isinstance(session_id, str)
+        send_method = info.get("МетодОтправкиКодаПодтверждения")
+        check_method = info.get("МетодПроверкиКодаИсключения")
+        if isinstance(send_method, str) and send_method.strip() and send_method.strip() != SEND_CODE_METHOD:
+            raise SabyAuthError(
+                "Saby asked to send the SMS with a method this server does not call: " + send_method.strip()
+            )
+        if isinstance(check_method, str) and check_method.strip() and check_method.strip() != CONFIRM_CODE_METHOD:
+            raise SabyAuthError(
+                "Saby asked to check the SMS with a method this server does not call: " + check_method.strip()
+            )
+        phone = info.get("Телефон")
+        if not isinstance(phone, str) or not phone.strip():
+            phone = info.get("телефон")
+        note = info.get("Сообщение")
+        phone_text = mask_phone(phone) if isinstance(phone, str) and phone.strip() else None
+        note_text = note.strip() if isinstance(note, str) and note.strip() else None
+        if note_text:
+            for secret in (identifier, session_id, self.config.password, self.session_id):
+                if isinstance(secret, str) and secret:
+                    note_text = note_text.replace(secret, "***")
+        return PendingAuth(
+            identifier=identifier.strip(),
+            session_id=session_id.strip(),
+            phone=phone_text,
+            message=note_text,
+        )
+
+    def _adopt_session(self, session_id: str) -> None:
+        cleaned = session_id.strip()
+        if not cleaned or any(ch in cleaned for ch in "\r\n\x00") or len(cleaned) > 4096:
+            raise SabyAuthError("Saby returned a session id this server will not store.")
+        self.session_id = cleaned
+        self.pending = None
+        if self._store is None:
+            return
+        try:
+            self._store.save(cleaned)
+        except SabyError:
+            raise
+        except OSError as exc:
+            raise SabyApiError(
+                "Saby accepted the login, but the session id could not be written to "
+                f"{self._store.path}."
+            ) from exc
+
+    def _drop_session(self) -> None:
+        self.session_id = None
+        self.pending = None
+        if self._store is not None:
+            self._store.clear()
+
+    def _code_required_error(self, *, sent: bool | None = None, detail: str | None = None) -> SabyCodeRequired:
+        pending = self.pending
+        phone = pending.phone if pending is not None else None
+        was_sent = pending.code_sent if sent is None and pending is not None else bool(sent)
+        return SabyCodeRequired(phone, sent=was_sent, detail=self._scrub(detail) if detail else None)
+
+    def _pending_view(self) -> dict[str, Any]:
+        pending = self.pending
+        return {
+            "ok": True,
+            "logged_in": False,
+            "code_required": True,
+            "phone": None if pending is None else pending.phone,
+            "message": None if pending is None else pending.message,
+            "sent": bool(pending and pending.code_sent),
+        }
+
+    def _result_or_raise(self, status: int, payload: Any) -> Any:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if error:
+            raise SabyApiError(self._error_text(payload))
+        if not isinstance(payload, dict) or "result" not in payload:
+            if status >= 400:
+                snippet = payload if isinstance(payload, str) else "no JSON body"
+                raise SabyApiError(self._scrub(f"HTTP {status}: {str(snippet)[:300]}"))
+            raise SabyApiError(f"Saby returned HTTP {status} without a JSON-RPC result.")
+        return payload["result"]
 
     def _unwrap(self, status: int, payload: Any, *, auth: bool) -> Any:
         error = payload.get("error") if isinstance(payload, dict) else None
@@ -772,6 +1360,9 @@ class SabyClient:
             message = error.get("message") or "unknown error"
             details = error.get("details") or ""
             data = error.get("data") or ""
+            if isinstance(data, dict):
+                # addinfo carries the temporary session id and the confirmation id.
+                data = {key: value for key, value in data.items() if key != "addinfo"}
             text = f"Saby error {error.get('code')}: {message}"
             if details:
                 text += f". {details}"
@@ -782,10 +1373,21 @@ class SabyClient:
             return self._scrub(payload)[:800]
         return self._scrub("Saby returned an unrecognized error.")
 
-    def _scrub(self, text: str) -> str:
-        password = self.config.password
-        if password:
-            text = text.replace(password, "***")
+    def _scrub(self, text: str, extra: tuple[str, ...] = ()) -> str:
+        secrets: list[str] = []
+        if self.config.password:
+            secrets.append(self.config.password)
+        if self.session_id:
+            secrets.append(self.session_id)
+        if self.pending is not None:
+            secrets.append(self.pending.session_id)
+            secrets.append(self.pending.identifier)
+        for item in extra:
+            if item and len(item) >= 4:
+                secrets.append(item)
+        for secret in secrets:
+            if secret:
+                text = text.replace(secret, "***")
         return text
 
 
@@ -795,7 +1397,10 @@ _client: SabyClient | None = None
 def get_client() -> SabyClient:
     global _client
     if _client is None:
-        _client = SabyClient(SabyConfig.from_env())
+        _client = SabyClient(
+            SabyConfig.from_env(),
+            session_store=SessionStore(session_file_from_env()),
+        )
     return _client
 
 
@@ -824,10 +1429,78 @@ mcp = MCPServer(
     "saby-tasks",
     instructions=(
         "Read-only view of the signed-in employee's tasks on online.saby.ru (Saby, formerly SBIS). "
-        "No tool creates, edits, closes, or reassigns a task."
+        "No tool creates, edits, closes, or reassigns a task. "
+        "If a task tool says an SMS code is required, ask the user for the digits and call "
+        "confirm_auth_code. Do not invent a code. send_auth_code sends the SMS again. "
+        "auth_status does not call Saby. Never print or ask for the password or the session id."
     ),
-    version="0.1.0",
+    version="0.2.0",
 )
+
+
+_AUTH_ACTION = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
+)
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="Saby login status",
+)
+@_guard
+def auth_status() -> dict[str, Any]:
+    """Whether a Saby session is stored, or an SMS code is already waiting.
+
+    Does not call Saby and does not send an SMS. `logged_in` means a session id
+    is stored from an earlier login. It is not a live check: the next task tool
+    renews the login if Saby rejects that id. `code_required` means Saby has
+    asked for an SMS code in this process. `phone` is the masked number from
+    that response. This tool never returns the password or the session id.
+
+    To start a login, call send_auth_code or any task tool.
+    """
+
+    return get_client().auth_status()
+
+
+@mcp.tool(
+    annotations=_AUTH_ACTION,
+    structured_output=False,
+    title="Send the Saby SMS code",
+)
+@_guard
+def send_auth_code() -> dict[str, Any]:
+    """Send the SMS confirmation code.
+
+    If no confirmation is waiting, this first calls СБИС.Аутентифицировать.
+    A normal login stores the session and sends nothing. If Saby asks for an
+    SMS code, this calls СБИС.ОтправитьКодАутентификации and keeps the new
+    confirmation id from that response. Calling it again sends a new SMS and
+    replaces the id. The parameters are top-level, not wrapped in Параметр.
+    """
+
+    return get_client().send_auth_code()
+
+
+@mcp.tool(
+    annotations=_AUTH_ACTION,
+    structured_output=False,
+    title="Confirm the Saby SMS code",
+)
+@_guard
+def confirm_auth_code(code: str) -> dict[str, Any]:
+    """Confirm the SMS code the user received and store the Saby session.
+
+    `code` is the digits from the SMS. Spaces and dashes are ignored. After a
+    successful call, task tools can run. A wrong code leaves the confirmation
+    waiting. This tool never returns the session id.
+    """
+
+    return get_client().confirm_auth_code(code)
 
 
 @mcp.tool(
@@ -848,6 +1521,9 @@ def list_my_tasks(status: str | None = None, limit: int = 20) -> dict[str, Any]:
     Author and the cabinet link are documented on СБИС.ПрочитатьДокумент; here
     they are filled only if this response already contains them. Deleted rows
     (Удален = Да) are dropped.
+
+    If Saby asks for an SMS code, the error tells you to ask the user for the
+    digits and call confirm_auth_code. Do not invent a code.
     """
 
     return get_client().list_my_tasks(status=status, limit=limit)
@@ -867,6 +1543,9 @@ def get_task(task_id: str) -> dict[str, Any]:
     executors found on events, stage names, and attachment names with file links.
     The task body of a СлужЗап lives in an XML attachment; this tool does not
     download that file. The cabinet link is СсылкаДляНашаОрганизация.
+
+    If Saby asks for an SMS code, the error tells you to ask the user for the
+    digits and call confirm_auth_code. Do not invent a code.
     """
 
     return get_client().get_task(task_id)
@@ -892,12 +1571,227 @@ def list_completed_today(since: str | None = None, limit: int = 20) -> dict[str,
     say it is written when an employee presses Done, and the method does not
     filter by who closed the task. `closed_by` is the event's Исполнитель when
     present. An empty list does not prove that nothing was closed.
+
+    If Saby asks for an SMS code, the error tells you to ask the user for the
+    digits and call confirm_auth_code. Do not invent a code.
     """
 
     return get_client().list_completed_since(since=since, limit=limit)
 
 
-def main() -> None:
+@dataclass(frozen=True, repr=False)
+class ServeSettings:
+    transport: str
+    host: str
+    port: int
+    token: str | None
+    allowed_hosts: tuple[str, ...]
+
+    def __repr__(self) -> str:
+        token = "set" if self.token else "missing"
+        return (
+            f"ServeSettings(transport={self.transport!r}, host={self.host!r}, "
+            f"port={self.port}, token={token}, allowed_hosts={self.allowed_hosts!r})"
+        )
+
+
+_TOKEN_ERROR = (
+    "HTTP mode needs SABY_MCP_TOKEN set to at least 32 characters and no whitespace. "
+    'Generate one with: uv run python -c "import secrets; print(secrets.token_urlsafe(32))"'
+)
+
+
+def resolve_serve_settings(argv: list[str], env: Mapping[str, str]) -> ServeSettings:
+    parser = argparse.ArgumentParser(prog="server.py")
+    parser.add_argument("--transport", choices=("stdio", "http"))
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    args = parser.parse_args(argv)
+    raw_transport = args.transport if args.transport is not None else (env.get("SABY_MCP_TRANSPORT") or "stdio")
+    transport = raw_transport.strip().lower().replace("_", "-")
+    if transport == "streamable-http":
+        transport = "http"
+    if transport not in {"stdio", "http"}:
+        raise SystemExit("SABY_MCP_TRANSPORT must be stdio or http.")
+    host = _first_text(args.host, env.get("SABY_MCP_HOST"), DEFAULT_HTTP_HOST)
+    if args.port is not None:
+        port = args.port
+    else:
+        raw_port = (env.get("SABY_MCP_PORT") or "").strip()
+        if not raw_port:
+            port = DEFAULT_HTTP_PORT
+        else:
+            try:
+                port = int(raw_port)
+            except ValueError:
+                raise SystemExit("SABY_MCP_PORT must be an integer from 1 to 65535.") from None
+    if port < 1 or port > 65535:
+        raise SystemExit("SABY_MCP_PORT must be an integer from 1 to 65535.")
+    raw_hosts = (env.get("SABY_MCP_ALLOWED_HOSTS") or "").strip()
+    allowed = tuple(part.strip() for part in raw_hosts.split(",") if part.strip())
+    token = env.get("SABY_MCP_TOKEN")
+    return ServeSettings(transport, host, port, token, allowed)
+
+
+def _first_text(flag: str | None, env_value: str | None, default: str) -> str:
+    if flag is not None and flag.strip():
+        return flag.strip()
+    if env_value is not None and env_value.strip():
+        return env_value.strip()
+    return default
+
+
+def require_http_token(token: str | None) -> str:
+    if token is None:
+        raise SystemExit(_TOKEN_ERROR)
+    cleaned = token.strip()
+    if len(cleaned) < MIN_HTTP_TOKEN_LEN or any(ch.isspace() for ch in cleaned):
+        raise SystemExit(_TOKEN_ERROR)
+    return cleaned
+
+
+def activate(argv: list[str], env: Mapping[str, str]) -> ServeSettings:
+    settings = resolve_serve_settings(argv, env)
+    if settings.transport != "http":
+        return settings
+    return replace(settings, token=require_http_token(settings.token))
+
+
+def token_matches(presented: str, expected: str) -> bool:
+    """Compare bearer tokens without leaking the length through the compare itself."""
+
+    if not isinstance(presented, str) or not isinstance(expected, str):
+        return False
+    left = hashlib.sha256(presented.encode("utf-8")).digest()
+    right = hashlib.sha256(expected.encode("utf-8")).digest()
+    return hmac.compare_digest(left, right)
+
+
+def bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    scheme, separator, rest = authorization.partition(" ")
+    if separator != " " or scheme.lower() != "bearer":
+        return None
+    token = rest.strip()
+    if not token or any(ch.isspace() for ch in token):
+        return None
+    return token
+
+
+class BearerTokenMiddleware:
+    """Reject every HTTP request whose bearer token does not match."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._token = token
+
+    def __repr__(self) -> str:
+        return "BearerTokenMiddleware(token=***)"
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        presented = bearer_token(_header(scope, "authorization"))
+        if presented is None or not token_matches(presented, self._token):
+            body = b"Unauthorized"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+        await self.app(scope, receive, send)
+
+
+def _header(scope: Mapping[str, Any], name: str) -> str | None:
+    target = name.lower().encode("latin-1")
+    for key, value in scope.get("headers") or []:
+        if key.lower() == target:
+            return value.decode("latin-1")
+    return None
+
+
+def _host_patterns(item: str) -> list[str]:
+    if item.endswith(":*"):
+        return [item]
+    return [item, f"{item}:*"]
+
+
+def transport_security_for(allowed_hosts: list[str]) -> TransportSecuritySettings:
+    """Loopback is the bind address. A quick tunnel's Host is not known yet.
+
+    With no SABY_MCP_ALLOWED_HOSTS, DNS-rebinding checks are off: cloudflared
+    sends a random trycloudflare.com Host, and the SDK's localhost allowlist
+    would answer 421. The bearer token is what rejects a caller who can open
+    the port. When the variable is set, those names plus localhost are allowed.
+    """
+
+    if not allowed_hosts:
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    for item in allowed_hosts:
+        hosts.extend(_host_patterns(item))
+        bare = item[:-2] if item.endswith(":*") else item
+        origins.append(f"https://{bare}")
+        origins.append(f"http://{bare}")
+        origins.append(f"https://{bare}:*")
+        origins.append(f"http://{bare}:*")
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
+
+
+def build_http_app(
+    token: str,
+    *,
+    host: str = DEFAULT_HTTP_HOST,
+    allowed_hosts: list[str] | None = None,
+) -> Any:
+    app = mcp.streamable_http_app(
+        streamable_http_path=MCP_HTTP_PATH,
+        transport_security=transport_security_for(list(allowed_hosts or [])),
+        host=host,
+    )
+    app.add_middleware(BearerTokenMiddleware, token=token)
+    return app
+
+
+def main(argv: list[str] | None = None) -> None:
+    apply_dotenv(dotenv_candidates(), os.environ)
+    settings = activate(sys.argv[1:] if argv is None else argv, os.environ)
+    if settings.transport == "http":
+        if not settings.token:
+            raise SystemExit(_TOKEN_ERROR)
+        app = build_http_app(
+            settings.token,
+            host=settings.host,
+            allowed_hosts=list(settings.allowed_hosts),
+        )
+        if settings.host not in {"127.0.0.1", "localhost", "::1"}:
+            print(
+                f"saby-tasks-mcp: HTTP is bound to {settings.host}, not only localhost.",
+                file=sys.stderr,
+            )
+        print(
+            f"saby-tasks-mcp: streamable HTTP on http://{settings.host}:{settings.port}{MCP_HTTP_PATH}",
+            file=sys.stderr,
+        )
+        import uvicorn
+
+        uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
+        return
     mcp.run(transport="stdio")
 
 
