@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+*.ovpn
+vpn/
+*.xml
+*.log
+.env
+.env.*
+mcp.json
+.cursor/
+saby-session*
+saby-cred*
+saby-pending*
