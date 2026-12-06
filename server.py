@@ -67,6 +67,18 @@ DPAPI_SESSION_PREFIX = b"saby-session-dpapi-v1\n"
 # Current-user DPAPI. CRYPTPROTECT_LOCAL_MACHINE is intentionally not set.
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
+TASK_LIST_METHOD = "Задача.Список"
+MILESTONE_LIST_METHOD = "Веха.СписокВех"
+# Internal methods of the Saby web UI. They are read-only list calls on /service/ with protocol 7.
+INTERNAL_METHODS = frozenset({TASK_LIST_METHOD, MILESTONE_LIST_METHOD})
+INTERNAL_PROTOCOL = 7
+# The web UI fills «ВехаДокумента» only for pages up to a few hundred rows, so pages stay at 100.
+TASK_PAGE_SIZE = 100
+MAX_TASK_PAGES = 50
+MILESTONE_LIMIT = 2000
+MAX_MILESTONE_REQUESTS = 120
+DEFAULT_MILESTONE_NAME = "online/inside"
+
 READ_ONLY_METHODS = frozenset(
     {
         "СБИС.Аутентифицировать",
@@ -75,6 +87,8 @@ READ_ONLY_METHODS = frozenset(
         "СБИС.СписокЗадач",
         "СБИС.ПрочитатьДокумент",
         "СБИС.СписокИзменений",
+        TASK_LIST_METHOD,
+        MILESTONE_LIST_METHOD,
     }
 )
 AUTH_METHODS = frozenset(
@@ -107,6 +121,14 @@ COMPLETED_CAVEAT = (
     "а не подтверждённая отметка «Выполнено» в интерфейсе задач. Кто закрыл задачу, "
     "метод не фильтрует. Реестр ExtSDK «Выполненные» (API.TaskList / API3.TaskList) "
     "не вызывается: он описан для плагина Saby, не для HTTP JSON-RPC."
+)
+
+INTERNAL_CAVEAT = (
+    "Список взят внутренним методом веб-интерфейса «Задача.Список» (ТипСписка «НаМне», плоский список, "
+    "страницы по 100 строк с курсором по полю Начало). Метод не входит в публичное API Saby и может "
+    "измениться. Веха (ВехаДокумента) приходит только для страниц до нескольких сотен строк. "
+    "person — второе лицо строки списка (обычно тот, кто поставил или передал задачу), это не "
+    "подтверждённый автор. stage — активный этап регламента."
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -493,6 +515,10 @@ class SabyConfig:
     def service_url(self) -> str:
         return f"{self.base_url}/service/?srv=1"
 
+    @property
+    def internal_url(self) -> str:
+        return f"{self.base_url}/service/"
+
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> SabyConfig:
         import os
@@ -857,6 +883,292 @@ def event_moment(event: Mapping[str, Any]) -> datetime | None:
     return parse_saby_datetime(raw)
 
 
+def collect_formats(node: Any, formats: dict[Any, Any] | None = None) -> dict[Any, Any]:
+    """Saby sends a record schema once and later records point to it by `f`. Gather them in order."""
+
+    if formats is None:
+        formats = {}
+    if isinstance(node, dict):
+        schema = node.get("s")
+        if "d" in node and "f" in node and isinstance(schema, list) and node["f"] not in formats:
+            formats[node["f"]] = schema
+        for value in node.values():
+            collect_formats(value, formats)
+    elif isinstance(node, list):
+        for value in node:
+            collect_formats(value, formats)
+    return formats
+
+
+def decode_record(value: Any, formats: Mapping[Any, Any]) -> Any:
+    """Turn a Saby record ({"d": [...], "s": [...]}) into a dict. Anything else is returned as it is."""
+
+    if not isinstance(value, dict) or not isinstance(value.get("d"), list):
+        return value
+    schema = value.get("s")
+    if not isinstance(schema, list):
+        schema = formats.get(value.get("f"))
+    if not isinstance(schema, list):
+        return value
+    out: dict[str, Any] = {}
+    for spec, item in zip(schema, value["d"]):
+        if isinstance(spec, dict) and isinstance(spec.get("n"), str):
+            out[spec["n"]] = decode_record(item, formats)
+    return out
+
+
+def recordset_rows(result: Any) -> tuple[list[str], list[list[Any]], Any]:
+    """Return (column names, rows, n) of an internal list result."""
+
+    if not isinstance(result, dict) or not isinstance(result.get("s"), list) or not isinstance(result.get("d"), list):
+        raise SabyApiError("Saby internal list result has no rows and columns.")
+    columns = [str(col.get("n")) for col in result["s"] if isinstance(col, dict)]
+    rows = [row for row in result["d"] if isinstance(row, list)]
+    return columns, rows, result.get("n")
+
+
+def has_more_rows(flag: Any) -> bool:
+    if isinstance(flag, dict):
+        return bool(flag.get("after"))
+    return flag is True
+
+
+def parse_short_date(value: Any) -> str | None:
+    """dd.MM.yy or dd.MM.yyyy to YYYY-MM-DD. Anything else gives None."""
+
+    if not isinstance(value, str):
+        return None
+    for pattern in ("%d.%m.%y", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(value.strip(), pattern).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def milestone_of(fields: Any) -> dict[str, Any] | None:
+    if not isinstance(fields, dict):
+        return None
+    raw = fields.get("ВехаДокумента")
+    if not isinstance(raw, dict):
+        return None
+    name = text_or_none(raw.get("name"))
+    if not name:
+        return None
+    term = text_or_none(raw.get("term"))
+    return {"name": name, "date": parse_short_date(term) or term, "count": raw.get("count")}
+
+
+def first_line(value: Any, limit: int = 200) -> str | None:
+    if not isinstance(value, str):
+        return None
+    for line in value.splitlines():
+        line = line.strip()
+        if line:
+            return line[:limit]
+    return None
+
+
+def person_name(value: Any) -> str | None:
+    if isinstance(value, dict):
+        return text_or_none(value.get("ФИО"))
+    return None
+
+
+def task_row_view(
+    row: Mapping[str, Any], formats: Mapping[Any, Any], *, with_description: bool = False
+) -> dict[str, Any] | None:
+    """One row of «Задача.Список» as a compact task."""
+
+    doc_id = row.get("@Документ")
+    if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id <= 0 or row.get("Удален") is True:
+        return None
+    fields = row.get("РП.ПоляДляРендера")
+    if not isinstance(fields, dict):
+        fields = {}
+    record = decode_record(row.get("РП.Документ"), formats)
+    state = record.get("Состояние") if isinstance(record, dict) else None
+    processing = state.get("Обработка") if isinstance(state, dict) else None
+    stage = processing.get("АктивныйЭтап") if isinstance(processing, dict) else None
+    marks = record.get("Пометки") if isinstance(record, dict) else None
+    term = fields.get("Срок") if isinstance(fields.get("Срок"), dict) else {}
+    deadline_raw = text_or_none(row.get("ДокументРасширение.Срок")) or text_or_none(term.get("Дата"))
+    description = fields.get("Description")
+    view: dict[str, Any] = {
+        "id": str(doc_id),
+        "number": text_or_none(row.get("Номер")),
+        "title": first_line(description) or text_or_none(row.get("ДокументРасширение.Название")),
+        "created": text_or_none(row.get("Дата")),
+        "deadline": deadline_raw[:10] if deadline_raw else None,
+        "overdue": term.get("Просрочено") if isinstance(term.get("Просрочено"), bool) else None,
+        "person": text_or_none(row.get("Лицо.Название")),
+        "workflow": text_or_none(fields.get("НазваниеРегламента")),
+        "stage": text_or_none(stage.get("Название")) if isinstance(stage, dict) else None,
+        "stage_since": text_or_none(stage.get("Начало")) if isinstance(stage, dict) else None,
+        "responsible": person_name(processing.get("Ответственный")) if isinstance(processing, dict) else None,
+        "state_code": processing.get("СостояниеКраткое") if isinstance(processing, dict) else None,
+        "important": marks.get("Важный") if isinstance(marks, dict) and isinstance(marks.get("Важный"), bool) else None,
+        "milestone": milestone_of(fields),
+        "subtasks": row.get("ЧислоПодзадач") if isinstance(row.get("ЧислоПодзадач"), int) else 0,
+        "attachments": row.get("КоличествоВложений") if isinstance(row.get("КоличествоВложений"), int) else 0,
+    }
+    if with_description:
+        view["description"] = text_or_none(description[:600] if isinstance(description, str) else None)
+    return view
+
+
+def _field(type_name: Any, name: str) -> dict[str, Any]:
+    return {"t": type_name, "n": name}
+
+
+_STR_ARRAY = {"n": "Массив", "t": "Строка"}
+
+
+def task_list_params(limit: int, cursor: str | None) -> dict[str, Any]:
+    """Parameters of «Задача.Список» as the web page «Задачи/На мне» sends them, flat list.
+
+    Paging: Навигация.Position is a record {Начало: "<Начало of the last row>"} (type «Дата и время»)
+    with its own format id f=1. Reusing f=0 makes Saby read it as the navigation schema and fail.
+    Direction stays "forward"; the list is sorted by Начало, newest first.
+    """
+
+    flt_fields: list[tuple[Any, str, Any]] = [
+        ("Логическое", "adaptive_list", False),
+        ("Логическое", "iterative_list", True),
+        ("Логическое", "new_navigation", True),
+        ("Логическое", "position_on_today", True),
+        ("Логическое", "translit_search", False),
+        ("Логическое", "ВключитьСписокИсполнителей", True),
+        (_STR_ARRAY, "ИдРегламента", []),
+        ("Строка", "ОтветственныйИлиОтправитель", None),
+        ("Строка", "ПапкаДокументов", "-1,ПапкаДокументов"),
+        ("Логическое", "ПлоскийСписок", True),
+        (_STR_ARRAY, "Проект", []),
+        ("Логическое", "ПростыеВД", True),
+        ("Логическое", "РассчитатьФото", True),
+        ("Строка", "ТипСписка", "НаМне"),
+        ("Строка", "ФильтрАвторИлиОтветственный", None),
+        (_STR_ARRAY, "ФильтрЗонаОтветственности", []),
+        ("Строка", "ФильтрИдЭтапа", None),
+        ("Строка", "ФильтрЛицо1", None),
+        ("Логическое", "ФильтрНепрочитанные", False),
+        ("Строка", "ФильтрОтправитель", None),
+        (_STR_ARRAY, "ФильтрПериод", []),
+        (_STR_ARRAY, "ФильтрПоВехе", []),
+        (_STR_ARRAY, "ФильтрПометкиВкл", []),
+        (_STR_ARRAY, "ФильтрПометкиИскл", []),
+        (_STR_ARRAY, "ФильтрПриоритет", []),
+        ("Строка", "ФильтрПросроченные", None),
+        ("Строка", "ФильтрПросроченныеПериод", None),
+        ("Строка", "ФильтрСрокДата", None),
+    ]
+    position: Any = None
+    if cursor:
+        position = {
+            "d": [cursor],
+            "s": [_field("Дата и время", "Начало")],
+            "_type": "record",
+            "f": 1,
+        }
+    return {
+        "Фильтр": {
+            "d": [value for _t, _n, value in flt_fields],
+            "s": [_field(t, n) for t, n, _v in flt_fields],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": None,
+        "Навигация": {
+            "d": ["forward", True, limit, position],
+            "s": [
+                _field("Строка", "Direction"),
+                _field("Логическое", "HasMore"),
+                _field("Число целое", "Limit"),
+                _field("Запись" if position else "Строка", "Position"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+        "ДопПоля": [],
+    }
+
+
+def next_task_cursor(rows: list[Mapping[str, Any]]) -> str | None:
+    """Cursor for the next page: the Начало of the last row.
+
+    Rows are newest first and the position is exclusive. If the last rows share one Начало,
+    step back to the row before that run, so the whole run is read again (duplicates are dropped by id).
+    """
+
+    stamps = [row.get("Начало") for row in rows if isinstance(row.get("Начало"), str)]
+    if not stamps:
+        return None
+    last = stamps[-1]
+    for stamp in reversed(stamps):
+        if stamp != last:
+            return stamp
+    return last
+
+
+def milestone_list_params(date_from: str, date_to: str, folder: int) -> dict[str, Any]:
+    flt_fields: list[tuple[Any, str, Any]] = [
+        ("Логическое", "iterative_list", True),
+        ("Логическое", "new_navigation", True),
+        ("Логическое", "position_on_today", False),
+        ("Логическое", "translit_search", True),
+        ("Строка", "ВидДерева", "Только листья"),
+        ("Число целое", "Раздел", folder),
+        ("Строка", "ФильтрДатаКнц", date_to),
+        ("Строка", "ФильтрДатаНач", date_from),
+        (_STR_ARRAY, "ФильтрОтветственный", []),
+        ("Строка", "ФильтрСостояниеВехи", "0,1,2,3,4,5"),
+    ]
+    return {
+        "Фильтр": {
+            "d": [value for _t, _n, value in flt_fields],
+            "s": [_field(t, n) for t, n, _v in flt_fields],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": {
+            "d": [[False, "Дата", True]],
+            "s": [_field("Логическое", "l"), _field("Строка", "n"), _field("Логическое", "o")],
+            "_type": "recordset",
+            "f": 0,
+        },
+        "Навигация": {
+            "d": [
+                "bothways",
+                True,
+                MILESTONE_LIMIT,
+                {
+                    "d": [f"{date_from} 00:00:00+03"],
+                    "s": [_field("Дата и время", "Веха.Дата")],
+                    "_type": "record",
+                    "f": 1,
+                },
+            ],
+            "s": [
+                _field("Строка", "Direction"),
+                _field("Логическое", "HasMore"),
+                _field("Число целое", "Limit"),
+                _field("Запись", "Position"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+        "ДопПоля": [],
+    }
+
+
+def parse_iso_day(value: str, label: str) -> date:
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d").date()
+    except (ValueError, AttributeError):
+        raise ValueError(f"{label} must be a date as YYYY-MM-DD.") from None
+
+
+
 class SabyClient:
     def __init__(
         self,
@@ -945,8 +1257,189 @@ class SabyClient:
         with self._lock:
             return self._call_locked(method, params, retried=False)
 
-    def list_my_tasks(self, status: str | None = None, limit: int = 20) -> dict[str, Any]:
-        kept_limit = check_limit(limit)
+    def list_my_tasks(
+        self,
+        status: str | None = None,
+        limit: int = 20,
+        milestone: str | None = None,
+        include_all: bool = True,
+        with_description: bool = False,
+    ) -> dict[str, Any]:
+        """All tasks «На мне» with their milestone, from the internal «Задача.Список».
+
+        With include_all (default) every page is read and `limit` is ignored. With include_all
+        False the first `limit` matching tasks (1..50) are returned. If the internal call fails
+        for a reason other than login, the public СБИС.СписокЗадач list is used instead; that
+        list has no milestone, and the result says so.
+        """
+
+        if not include_all:
+            check_limit(limit)
+        wanted_status = status.strip().casefold() if isinstance(status, str) and status.strip() else None
+        wanted_milestone = milestone.strip().casefold() if isinstance(milestone, str) and milestone.strip() else None
+        try:
+            fetched, pages, complete = self._fetch_task_rows(with_description=with_description)
+        except SabyAuthError:
+            raise
+        except SabyApiError as exc:
+            fallback = self.list_my_tasks_legacy(
+                status=status, limit=None if include_all else limit
+            )
+            fallback["api"] = dict(fallback["api"], fallback_reason=self._scrub(str(exc))[:300])
+            fallback["milestones_available"] = False
+            return fallback
+        tasks: list[dict[str, Any]] = []
+        for task in fetched:
+            if wanted_status and wanted_status not in " ".join(
+                str(task.get(key) or "") for key in ("stage", "workflow")
+            ).casefold():
+                continue
+            mile = task.get("milestone")
+            if wanted_milestone and not (mile and wanted_milestone in str(mile["name"]).casefold()):
+                continue
+            tasks.append(task)
+        has_more = False
+        if not include_all and len(tasks) > limit:
+            tasks = tasks[:limit]
+            has_more = True
+        by_milestone: dict[str, dict[str, Any]] = {}
+        for task in tasks:
+            mile = task.get("milestone")
+            if mile:
+                entry = by_milestone.setdefault(
+                    mile["name"], {"name": mile["name"], "date": mile["date"], "tasks": 0}
+                )
+                entry["tasks"] += 1
+        with_milestone = sum(1 for task in tasks if task.get("milestone"))
+        return {
+            "tasks": tasks,
+            "count": len(tasks),
+            "total_in_saby": len(fetched),
+            "with_milestone": with_milestone,
+            "without_milestone": len(tasks) - with_milestone,
+            "milestones": sorted(by_milestone.values(), key=lambda item: (str(item["date"]), item["name"])),
+            "complete": complete,
+            "has_more": has_more or not complete,
+            "pages_read": pages,
+            "milestones_available": True,
+            "api": {"method": TASK_LIST_METHOD, "list_type": "НаМне", "page_size": TASK_PAGE_SIZE},
+            "caveat": INTERNAL_CAVEAT,
+        }
+
+    def _fetch_task_rows(self, *, with_description: bool) -> tuple[list[dict[str, Any]], int, bool]:
+        """Read «Задача.Список» page by page until Saby says there is nothing more."""
+
+        tasks: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        pages = 0
+        for pages in range(1, MAX_TASK_PAGES + 1):
+            result = self.call(TASK_LIST_METHOD, task_list_params(TASK_PAGE_SIZE, cursor))
+            columns, raw_rows, more = recordset_rows(result)
+            formats = collect_formats(result)
+            rows = [dict(zip(columns, row)) for row in raw_rows]
+            added = 0
+            for row in rows:
+                view = task_row_view(row, formats, with_description=with_description)
+                if view is None or view["id"] in seen:
+                    continue
+                seen.add(view["id"])
+                tasks.append(view)
+                added += 1
+            if not has_more_rows(more):
+                return tasks, pages, True
+            next_cursor = next_task_cursor(rows)
+            if not rows or not next_cursor or (next_cursor == cursor) or added == 0:
+                return tasks, pages, False
+            cursor = next_cursor
+        return tasks, pages, False
+
+    def list_milestones(
+        self,
+        date_from: str,
+        date_to: str,
+        name_contains: str | None = DEFAULT_MILESTONE_NAME,
+        folder: int = -1,
+    ) -> dict[str, Any]:
+        """Milestones (вехи) with a date in [date_from, date_to], read by month from «Веха.СписокВех»."""
+
+        start = parse_iso_day(date_from, "date_from")
+        end = parse_iso_day(date_to, "date_to")
+        if end < start:
+            raise ValueError("date_to must not be before date_from.")
+        if (end - start).days > 800:
+            raise ValueError("The range is limited to about two years. Ask for a shorter period.")
+        if isinstance(folder, bool) or not isinstance(folder, int):
+            raise ValueError("folder must be an integer folder id, or -1 for all folders.")
+        wanted = name_contains.strip().casefold() if isinstance(name_contains, str) and name_contains.strip() else None
+        requests_made = 0
+        truncated_days: list[str] = []
+
+        def fetch(day_from: date, day_to: date) -> list[dict[str, Any]]:
+            nonlocal requests_made
+            requests_made += 1
+            if requests_made > MAX_MILESTONE_REQUESTS:
+                raise SabyApiError("Too many milestone requests for this range. Ask for a shorter period.")
+            params = milestone_list_params(day_from.isoformat(), day_to.isoformat(), folder)
+            result = self.call(MILESTONE_LIST_METHOD, params)
+            columns, raw_rows, more = recordset_rows(result)
+            if has_more_rows(more):
+                if day_to > day_from:
+                    middle = day_from + timedelta(days=(day_to - day_from).days // 2)
+                    return fetch(day_from, middle) + fetch(middle + timedelta(days=1), day_to)
+                truncated_days.append(day_from.isoformat())
+            out: list[dict[str, Any]] = []
+            for raw in raw_rows:
+                row = dict(zip(columns, raw))
+                doc_id = row.get("@Документ")
+                if isinstance(doc_id, bool) or not isinstance(doc_id, int) or doc_id <= 0:
+                    continue
+                when = text_or_none(row.get("Веха.Дата"))
+                out.append(
+                    {
+                        "id": str(doc_id),
+                        "guid": text_or_none(row.get("ИдентификаторДокумента")),
+                        "name": text_or_none(row.get("ДокументРасширение.Название")),
+                        "date": when[:10] if when else None,
+                        "state": row.get("Веха.Состояние"),
+                        "task_count": row.get("Вх.КоличествоЗадач"),
+                        "responsible": text_or_none(row.get("Сотрудник.Название")),
+                    }
+                )
+            return out
+
+        found: dict[str, dict[str, Any]] = {}
+        day = start
+        while day <= end:
+            next_month = (day.replace(day=1) + timedelta(days=32)).replace(day=1)
+            chunk_end = min(next_month - timedelta(days=1), end)
+            for item in fetch(day, chunk_end):
+                if item["id"] in found:
+                    continue
+                if not item["date"] or not (start.isoformat() <= item["date"] <= end.isoformat()):
+                    continue
+                if wanted and wanted not in str(item["name"] or "").casefold():
+                    continue
+                found[item["id"]] = item
+            day = chunk_end + timedelta(days=1)
+        milestones = sorted(found.values(), key=lambda item: (item["date"], item["name"] or ""))
+        by_month: dict[str, int] = {}
+        for item in milestones:
+            by_month[item["date"][:7]] = by_month.get(item["date"][:7], 0) + 1
+        return {
+            "milestones": milestones,
+            "count": len(milestones),
+            "by_month": by_month,
+            "complete": not truncated_days,
+            "truncated_days": truncated_days,
+            "requests": requests_made,
+            "api": {"method": MILESTONE_LIST_METHOD, "folder": folder, "name_contains": name_contains},
+        }
+
+    def list_my_tasks_legacy(self, status: str | None = None, limit: int | None = 20) -> dict[str, Any]:
+        """The public СБИС.СписокЗадач list. It has no milestone. `limit=None` reads every page we may."""
+
+        kept_limit = check_limit(limit) if limit is not None else MAX_PAGES * PAGE_SIZE
         query = status.strip() if isinstance(status, str) and status.strip() else None
         cursor: str | None = None
         tasks: list[dict[str, Any]] = []
@@ -1183,15 +1676,23 @@ class SabyClient:
     ) -> tuple[int, Any]:
         self._ensure_allowed(method)
         self._ids += 1
-        body = {"jsonrpc": "2.0", "method": method, "params": params, "id": self._ids}
+        body: dict[str, Any] = {"jsonrpc": "2.0", "method": method, "params": params, "id": self._ids}
         headers = {
             "Content-Type": "application/json-rpc;charset=utf-8",
             "Accept": "application/json",
             "User-Agent": USER_AGENT,
         }
+        if method in INTERNAL_METHODS:
+            body = {"jsonrpc": "2.0", "protocol": INTERNAL_PROTOCOL, **{k: v for k, v in body.items() if k != "jsonrpc"}}
+            headers["Content-Type"] = "application/json; charset=UTF-8"
         if session_id:
             headers["X-SBISSessionID"] = session_id
-        url = self.config.auth_url if method in AUTH_METHODS else self.config.service_url
+        if method in AUTH_METHODS:
+            url = self.config.auth_url
+        elif method in INTERNAL_METHODS:
+            url = self.config.internal_url
+        else:
+            url = self.config.service_url
         try:
             return self.transport.post(url, body, headers)
         except SabyError:
@@ -1506,27 +2007,73 @@ def confirm_auth_code(code: str) -> dict[str, Any]:
 @mcp.tool(
     annotations=_READ_ONLY,
     structured_output=False,
-    title="List my open Saby tasks",
+    title="List my Saby tasks with milestones",
 )
 @_guard
-def list_my_tasks(status: str | None = None, limit: int = 20) -> dict[str, Any]:
-    """Tasks from the signed-in user's Saby inbox «Задачи/На мне».
+def list_my_tasks(
+    status: str | None = None,
+    limit: int = 20,
+    milestone: str | None = None,
+    include_all: bool = True,
+    with_description: bool = False,
+) -> dict[str, Any]:
+    """All tasks from the signed-in user's Saby inbox «Задачи/На мне», each with its milestone (веха).
 
-    Returns id, title, status (code and name), priority (usually null), deadline,
-    author, and link when the payload has them. `status` filters by state code
-    (exact) or state name (substring), case-insensitive. `limit` is 1..50.
+    By default (include_all=true) every task is returned and `limit` is ignored; the answer says
+    `complete: true` when the last page was read. With include_all=false the first `limit` (1..50)
+    matching tasks are returned. Each task has id, number, title (first line of the text),
+    created, deadline, overdue, person, workflow, stage, stage_since, responsible, state_code,
+    important, milestone {name, date, count} or null, subtasks, attachments. The result also lists
+    the milestones found with a task count and how many tasks have none.
 
-    This calls СБИС.СписокЗадач with ТипСписка «НаМне». The help page does not
-    define that folder as strictly open work. Priority is not a documented field.
-    Author and the cabinet link are documented on СБИС.ПрочитатьДокумент; here
-    they are filled only if this response already contains them. Deleted rows
-    (Удален = Да) are dropped.
+    `status` keeps tasks whose stage or workflow name contains the text (case-insensitive), for
+    example «приёмк». `milestone` keeps tasks whose milestone name contains the text, for example
+    «26.6204». `with_description` adds the first 600 characters of the task text.
+
+    The list comes from the internal method «Задача.Список» that the Saby web page uses. If it
+    fails, the public СБИС.СписокЗадач is used and there are no milestones
+    (`milestones_available: false`).
 
     If Saby asks for an SMS code, the error tells you to ask the user for the
     digits and call confirm_auth_code. Do not invent a code.
     """
 
-    return get_client().list_my_tasks(status=status, limit=limit)
+    return get_client().list_my_tasks(
+        status=status,
+        limit=limit,
+        milestone=milestone,
+        include_all=include_all,
+        with_description=with_description,
+    )
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="List Saby milestones",
+)
+@_guard
+def list_milestones(
+    date_from: str,
+    date_to: str,
+    name_contains: str | None = DEFAULT_MILESTONE_NAME,
+    folder: int = -1,
+) -> dict[str, Any]:
+    """Milestones (вехи) whose date is in [date_from, date_to], dates as YYYY-MM-DD.
+
+    `name_contains` keeps milestones whose name contains the text, case-insensitive; the default
+    is «online/inside», pass an empty string for all. `folder` is a milestone folder id, -1 for
+    all folders (folder 121023303 is «Основные выпуски, миноры, аварии»). The range is read by
+    month through the internal «Веха.СписокВех» and is limited to about two years. Returns id,
+    guid, name, date, state, task_count, responsible, plus counts by month.
+
+    If Saby asks for an SMS code, the error tells you to ask the user for the
+    digits and call confirm_auth_code. Do not invent a code.
+    """
+
+    return get_client().list_milestones(
+        date_from=date_from, date_to=date_to, name_contains=name_contains, folder=folder
+    )
 
 
 @mcp.tool(
