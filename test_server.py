@@ -145,7 +145,7 @@ class AuthTests(unittest.TestCase):
             ]
         )
         client = SabyClient(config(SABY_ACCOUNT="42"), transport)
-        result = client.list_my_tasks(limit=5)
+        result = client.list_my_tasks_legacy(limit=5)
         self.assertEqual(result["count"], 1)
         auth, service = transport.calls
         self.assertEqual(auth["url"], "https://online.saby.ru/auth/service/")
@@ -180,7 +180,7 @@ class AuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyAuthError) as caught:
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         text = str(caught.exception)
         self.assertIn("Saby authentication failed", text)
         self.assertIn("-32000", text)
@@ -192,7 +192,7 @@ class AuthTests(unittest.TestCase):
         transport = ScriptedTransport([envelope({"ИдентификаторСессии": "sid"})])
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyAuthError) as caught:
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         self.assertIn("session id string", str(caught.exception))
 
 
@@ -207,7 +207,7 @@ class SessionTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         client.session_id = "sid-old"
-        result = client.list_my_tasks(limit=5)
+        result = client.list_my_tasks_legacy(limit=5)
         self.assertEqual(result["tasks"][0]["id"], "doc-1")
         self.assertEqual(transport.calls[0]["headers"]["X-SBISSessionID"], "sid-old")
         self.assertEqual(transport.calls[1]["body"]["method"], "СБИС.Аутентифицировать")
@@ -226,7 +226,7 @@ class SessionTests(unittest.TestCase):
         client = SabyClient(config(), transport)
         client.session_id = "sid-old"
         with self.assertRaises(SabyAuthError) as caught:
-            client.list_my_tasks(limit=5)
+            client.list_my_tasks_legacy(limit=5)
         self.assertIn("did not help", str(caught.exception))
         self.assertEqual(len(transport.calls), 3)
 
@@ -247,7 +247,7 @@ class SessionTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         client.session_id = "sid-old"
-        result = client.list_my_tasks(limit=5)
+        result = client.list_my_tasks_legacy(limit=5)
         self.assertEqual(result["tasks"], [])
         self.assertEqual(transport.calls[2]["headers"]["X-SBISSessionID"], "sid-new")
 
@@ -257,7 +257,7 @@ class ListTests(unittest.TestCase):
         client, transport = client_with(
             [envelope({"Документ": [document()], "Навигация": {"ЕстьЕще": "Да", "РазмерСтраницы": "50"}})]
         )
-        result = client.list_my_tasks(limit=5)
+        result = client.list_my_tasks_legacy(limit=5)
         body = transport.calls[0]["body"]
         self.assertEqual(body["method"], "СБИС.СписокЗадач")
         filt = body["params"]["Фильтр"]
@@ -281,7 +281,7 @@ class ListTests(unittest.TestCase):
         client, _transport = client_with(
             [envelope({"Документ": row, "Навигация": {"ЕстьЕще": "Нет"}})]
         )
-        result = client.list_my_tasks(limit=5)
+        result = client.list_my_tasks_legacy(limit=5)
         self.assertEqual(result["tasks"][0]["deadline"], "11.12.2026")
 
     def test_status_filter_pages_with_cursor_and_drops_deleted(self) -> None:
@@ -306,7 +306,7 @@ class ListTests(unittest.TestCase):
                 envelope({"Документ": [second], "Навигация": {"ЕстьЕще": "Нет"}}),
             ]
         )
-        result = client.list_my_tasks(status="подписан", limit=5)
+        result = client.list_my_tasks_legacy(status="подписан", limit=5)
         self.assertEqual([task["id"] for task in result["tasks"]], ["wait-1"])
         self.assertFalse(result["has_more"])
         second_filter = transport.calls[1]["body"]["params"]["Фильтр"]
@@ -332,15 +332,271 @@ class ListTests(unittest.TestCase):
                 )
             ]
         )
-        result = client.list_my_tasks(status="7", limit=10)
+        result = client.list_my_tasks_legacy(status="7", limit=10)
         self.assertEqual([task["id"] for task in result["tasks"]], ["done"])
 
     def test_limit_validation(self) -> None:
         client, transport = client_with([])
         with self.assertRaises(ValueError):
-            client.list_my_tasks(limit=0)
+            client.list_my_tasks_legacy(limit=0)
         with self.assertRaises(ValueError):
-            client.list_my_tasks(limit=51)
+            client.list_my_tasks_legacy(limit=51)
+        self.assertEqual(transport.calls, [])
+
+
+TASK_COLUMNS = [
+    "@Документ", "Начало", "ПорНомер", "Дата", "Номер", "Удален", "ДокументРасширение.Срок",
+    "ДокументРасширение.Название", "ЧислоПодзадач", "КоличествоВложений", "Лицо.Название",
+    "РП.Документ", "РП.ПоляДляРендера",
+]
+DOC_COLUMNS = [{"n": "ИдО", "t": "Строка"}, {"n": "Состояние", "t": "Запись"}, {"n": "Пометки", "t": "Запись"}]
+STATE_FORMAT = [{"n": "Обработка", "t": "Запись"}]
+PROCESSING_FORMAT = [
+    {"n": "СостояниеКраткое", "t": "Число целое"},
+    {"n": "Ответственный", "t": "Запись"},
+    {"n": "АктивныйЭтап", "t": "Запись"},
+]
+PERSON_FORMAT = [{"n": "Лицо", "t": "Число целое"}, {"n": "ФИО", "t": "Строка"}]
+STAGE_FORMAT = [{"n": "Название", "t": "Строка"}, {"n": "Начало", "t": "Строка"}]
+MARKS_FORMAT = [{"n": "Важный", "t": "Логическое"}]
+
+
+def task_row(doc_id: int, started: str, *, milestone: dict[str, Any] | None = None,
+             stage: str = "Выполнение", first_use: bool = True) -> list[Any]:
+    """One row shaped like «Задача.Список». Later rows reuse record formats by `f` only."""
+
+    def record(fid: int, values: list[Any], schema: list[dict[str, str]]) -> dict[str, Any]:
+        out: dict[str, Any] = {"f": fid, "d": values, "_type": "record"}
+        if first_use:
+            out["s"] = schema
+        return out
+
+    state = record(
+        4,
+        [record(5, [10, record(6, [1, "Иванов Иван"], PERSON_FORMAT), record(7, [stage, started], STAGE_FORMAT)],
+                PROCESSING_FORMAT)],
+        STATE_FORMAT,
+    )
+    document = record(2, [str(doc_id), state, record(8, [doc_id % 2 == 0], MARKS_FORMAT)], DOC_COLUMNS)
+    fields = {
+        "Description": f"Задача {doc_id}\nвторая строка",
+        "ВехаДокумента": milestone or {},
+        "НазваниеРегламента": "Задача в разработку",
+        "Срок": {"Дата": "2026-12-08T23:59:00", "Просрочено": False},
+    }
+    return [doc_id, started, 1000 + doc_id, "2026-12-01", str(doc_id), False, "2026-12-08 23:59:00+03", None, 2, 1,
+            "Петров Пётр", document, fields]
+
+
+def task_result(rows: list[list[Any]], more: bool) -> dict[str, Any]:
+    return {
+        "s": [{"n": name, "t": "Строка"} for name in TASK_COLUMNS],
+        "d": rows,
+        "n": more,
+        "_type": "recordset",
+    }
+
+
+MILESTONE = {"count": 1, "name": "26.6204 online/inside (26.6200 Platforma)", "term": "08.12.26"}
+
+
+class InternalTaskListTests(unittest.TestCase):
+    def test_request_shape_and_parsed_task(self) -> None:
+        rows = [task_row(11, "2026-12-03 18:00:00.100000+03", milestone=MILESTONE)]
+        client, transport = client_with([envelope(task_result(rows, False))])
+        result = client.list_my_tasks()
+        call = transport.calls[0]
+        self.assertEqual(call["url"], "https://online.saby.ru/service/")
+        self.assertEqual(call["body"]["method"], "Задача.Список")
+        self.assertEqual(call["body"]["protocol"], 7)
+        self.assertEqual(call["headers"]["Content-Type"], "application/json; charset=UTF-8")
+        self.assertEqual(call["headers"]["X-SBISSessionID"], "sid-existing")
+        flt = call["body"]["params"]["Фильтр"]
+        values = {col["n"]: value for col, value in zip(flt["s"], flt["d"])}
+        self.assertEqual(values["ТипСписка"], "НаМне")
+        self.assertIs(values["ПлоскийСписок"], True)
+        self.assertEqual(values["ПапкаДокументов"], "-1,ПапкаДокументов")
+        nav = call["body"]["params"]["Навигация"]
+        self.assertEqual(nav["d"], ["forward", True, 100, None])
+        task = result["tasks"][0]
+        self.assertEqual(task["id"], "11")
+        self.assertEqual(task["title"], "Задача 11")
+        self.assertEqual(task["deadline"], "2026-12-08")
+        self.assertEqual(task["person"], "Петров Пётр")
+        self.assertEqual(task["stage"], "Выполнение")
+        self.assertEqual(task["responsible"], "Иванов Иван")
+        self.assertEqual(task["milestone"], {"name": MILESTONE["name"], "date": "2026-12-08", "count": 1})
+        self.assertIs(task["important"], False)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["total_in_saby"], 1)
+        self.assertEqual(result["with_milestone"], 1)
+        self.assertEqual(result["milestones"], [{"name": MILESTONE["name"], "date": "2026-12-08", "tasks": 1}])
+        self.assertTrue(result["milestones_available"])
+
+    def test_pages_with_a_position_record_until_nothing_is_left(self) -> None:
+        page1 = [task_row(21, "2026-12-03 18:00:00.300000+03", milestone=MILESTONE),
+                 task_row(22, "2026-12-03 17:00:00.200000+03")]
+        page2 = [task_row(23, "2026-12-02 12:00:00.100000+03", first_use=False)]
+        client, transport = client_with(
+            [envelope(task_result(page1, True)), envelope(task_result(page2, False))]
+        )
+        result = client.list_my_tasks()
+        self.assertEqual([task["id"] for task in result["tasks"]], ["21", "22", "23"])
+        self.assertEqual(result["pages_read"], 2)
+        self.assertTrue(result["complete"])
+        nav = transport.calls[1]["body"]["params"]["Навигация"]
+        self.assertEqual(nav["d"][0], "forward")
+        position = nav["d"][3]
+        self.assertEqual(position["d"], ["2026-12-03 18:00:00.300000+03"])
+        self.assertEqual(position["s"], [{"t": "Дата и время", "n": "Начало"}])
+        self.assertEqual(position["_type"], "record")
+        self.assertEqual(position["f"], 1)
+        self.assertEqual(nav["s"][3], {"t": "Запись", "n": "Position"})
+        self.assertIsNone(transport.calls[0]["body"]["params"]["Навигация"]["d"][3])
+
+    def test_formats_defined_on_an_earlier_page_are_reused(self) -> None:
+        page1 = [task_row(31, "2026-12-03 18:00:00.300000+03")]
+        page2 = [task_row(32, "2026-12-02 12:00:00.100000+03", stage="Проверка", first_use=False)]
+        client, _transport = client_with(
+            [envelope(task_result(page1, True)), envelope(task_result(page2, False))]
+        )
+        # Page two has no schemas at all, so its stage cannot be named. The task is still listed.
+        result = client.list_my_tasks()
+        self.assertEqual(len(result["tasks"]), 2)
+        self.assertIsNone(result["tasks"][1]["stage"])
+
+    def test_a_tied_start_time_at_the_page_end_is_read_again_and_deduplicated(self) -> None:
+        tie = "2026-12-03 10:00:00.500000+03"
+        page1 = [task_row(41, "2026-12-03 18:00:00.000000+03"), task_row(42, tie)]
+        page2 = [task_row(42, tie), task_row(43, tie), task_row(44, "2026-12-01 09:00:00.000000+03")]
+        client, transport = client_with(
+            [envelope(task_result(page1, True)), envelope(task_result(page2, False))]
+        )
+        result = client.list_my_tasks()
+        self.assertEqual([task["id"] for task in result["tasks"]], ["41", "42", "43", "44"])
+        position = transport.calls[1]["body"]["params"]["Навигация"]["d"][3]
+        self.assertEqual(position["d"], ["2026-12-03 18:00:00.000000+03"])
+
+    def test_stops_when_a_page_adds_nothing_new(self) -> None:
+        page = [task_row(51, "2026-12-03 18:00:00.000000+03")]
+        client, transport = client_with(
+            [envelope(task_result(page, True)), envelope(task_result(page, True))]
+        )
+        result = client.list_my_tasks()
+        self.assertEqual(result["count"], 1)
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["has_more"])
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_filters_and_limit_when_not_include_all(self) -> None:
+        rows = [
+            task_row(61, "2026-12-03 18:00:00.000000+03", milestone=MILESTONE, stage="На приёмке"),
+            task_row(62, "2026-12-03 17:00:00.000000+03", stage="Разработка"),
+            task_row(63, "2026-12-03 16:00:00.000000+03", milestone=MILESTONE, stage="Разработка"),
+        ]
+        client, _t = client_with([envelope(task_result(rows, False))])
+        by_milestone = client.list_my_tasks(milestone="26.6204")
+        self.assertEqual([task["id"] for task in by_milestone["tasks"]], ["61", "63"])
+        self.assertEqual(by_milestone["total_in_saby"], 3)
+        client, _t = client_with([envelope(task_result(rows, False))])
+        by_stage = client.list_my_tasks(status="приёмк")
+        self.assertEqual([task["id"] for task in by_stage["tasks"]], ["61"])
+        client, _t = client_with([envelope(task_result(rows, False))])
+        limited = client.list_my_tasks(limit=2, include_all=False)
+        self.assertEqual(limited["count"], 2)
+        self.assertTrue(limited["has_more"])
+        with self.assertRaises(ValueError):
+            client.list_my_tasks(limit=0, include_all=False)
+
+    def test_folder_rows_and_deleted_rows_are_skipped(self) -> None:
+        rows = [task_row(71, "2026-12-03 18:00:00.000000+03"), task_row(-5, "2026-12-03 17:00:00.000000+03")]
+        deleted = task_row(72, "2026-12-03 16:00:00.000000+03")
+        deleted[TASK_COLUMNS.index("Удален")] = True
+        client, _t = client_with([envelope(task_result(rows + [deleted], False))])
+        self.assertEqual([task["id"] for task in client.list_my_tasks()["tasks"]], ["71"])
+
+    def test_falls_back_to_the_public_list_when_the_internal_call_fails(self) -> None:
+        client, transport = client_with(
+            [
+                (200, {"jsonrpc": "2.0", "error": {"code": -32603, "message": "Внутренняя ошибка сервера."}, "id": 1}),
+                envelope({"Документ": [document()], "Навигация": {"ЕстьЕще": "Нет"}}),
+            ]
+        )
+        result = client.list_my_tasks()
+        self.assertEqual([call["body"]["method"] for call in transport.calls], ["Задача.Список", "СБИС.СписокЗадач"])
+        self.assertFalse(result["milestones_available"])
+        self.assertEqual(result["api"]["method"], "СБИС.СписокЗадач")
+        self.assertIn("Внутренняя ошибка", result["api"]["fallback_reason"])
+        self.assertEqual(result["tasks"][0]["id"], "doc-1")
+
+    def test_a_login_problem_is_not_hidden_by_the_fallback(self) -> None:
+        client, _transport = client_with([twofa_error(), envelope("vldn_type(auth)_new")])
+        with self.assertRaises(SabyCodeRequired):
+            client.list_my_tasks()
+
+
+def milestone_result(rows: list[list[Any]], more: Any = None) -> dict[str, Any]:
+    cols = ["@Документ", "ИдентификаторДокумента", "ДокументРасширение.Название", "Веха.Дата",
+            "Веха.Состояние", "Вх.КоличествоЗадач", "Сотрудник.Название"]
+    return {"s": [{"n": name, "t": "Строка"} for name in cols], "d": rows,
+            "n": more if more is not None else {"before": False, "after": False}, "_type": "recordset"}
+
+
+class MilestoneTests(unittest.TestCase):
+    def test_request_shape_and_filtering(self) -> None:
+        rows = [
+            [101, "guid-1", "26.6204 online/inside (26.6200 Platforma)", "2026-12-08", 1, 12, "Петров Пётр"],
+            [102, "guid-2", "26.6204 1c vo2", "2026-12-08", 1, 3, None],
+            [-1, None, "folder", None, None, None, None],
+            [103, "guid-3", "26.5100 online/inside", "2026-11-30", 1, 1, None],
+        ]
+        client, transport = client_with([envelope(milestone_result(rows))])
+        result = client.list_milestones("2026-12-01", "2026-12-31")
+        call = transport.calls[0]
+        self.assertEqual(call["body"]["method"], "Веха.СписокВех")
+        self.assertEqual(call["body"]["protocol"], 7)
+        self.assertEqual(call["url"], "https://online.saby.ru/service/")
+        params = call["body"]["params"]
+        flt = {col["n"]: value for col, value in zip(params["Фильтр"]["s"], params["Фильтр"]["d"])}
+        self.assertEqual(flt["ФильтрДатаНач"], "2026-12-01")
+        self.assertEqual(flt["ФильтрДатаКнц"], "2026-12-31")
+        self.assertEqual(flt["Раздел"], -1)
+        self.assertIs(flt["position_on_today"], False)
+        nav = params["Навигация"]["d"]
+        self.assertEqual(nav[:3], ["bothways", True, 2000])
+        self.assertEqual(nav[3]["d"], ["2026-12-01 00:00:00+03"])
+        self.assertEqual(nav[3]["f"], 1)
+        self.assertEqual([item["id"] for item in result["milestones"]], ["101"])
+        self.assertEqual(result["milestones"][0]["task_count"], 12)
+        self.assertEqual(result["by_month"], {"2026-12": 1})
+        self.assertTrue(result["complete"])
+
+    def test_splits_a_range_that_has_more_rows_and_reads_month_by_month(self) -> None:
+        first = [[201, "g", "26.6 online/inside", "2026-12-02", 1, 1, None]]
+        second = [[202, "g2", "26.7 online/inside", "2026-12-20", 1, 1, None]]
+        client, transport = client_with(
+            [
+                envelope(milestone_result([], {"before": False, "after": True})),
+                envelope(milestone_result(first)),
+                envelope(milestone_result(second)),
+                envelope(milestone_result([[203, "g3", "27.1 online/inside", "2027-01-05", 1, 1, None]])),
+            ]
+        )
+        result = client.list_milestones("2026-12-01", "2027-01-31", name_contains="online/inside")
+        self.assertEqual([item["id"] for item in result["milestones"]], ["201", "202", "203"])
+        self.assertEqual(result["by_month"], {"2026-12": 2, "2027-01": 1})
+        self.assertEqual(result["requests"], 4)
+        halves = [
+            (call["body"]["params"]["Фильтр"]["d"][7], call["body"]["params"]["Фильтр"]["d"][6])
+            for call in transport.calls[:3]
+        ]
+        self.assertEqual(halves, [("2026-12-01", "2026-12-31"), ("2026-12-01", "2026-12-16"), ("2026-12-17", "2026-12-31")])
+
+    def test_bad_arguments(self) -> None:
+        client, transport = client_with([])
+        for args in (("2026-13-01", "2026-12-31"), ("2026-12-31", "2026-12-01"), ("2024-01-01", "2027-12-31")):
+            with self.assertRaises(ValueError):
+                client.list_milestones(*args)
         self.assertEqual(transport.calls, [])
 
 
@@ -485,6 +741,8 @@ class GuardTests(unittest.TestCase):
                 "СБИС.СписокЗадач",
                 "СБИС.ПрочитатьДокумент",
                 "СБИС.СписокИзменений",
+                "Задача.Список",
+                "Веха.СписокВех",
             },
         )
         for name in READ_ONLY_METHODS:
@@ -498,6 +756,7 @@ class GuardTests(unittest.TestCase):
             set(tools),
             {
                 "list_my_tasks",
+                "list_milestones",
                 "get_task",
                 "list_completed_today",
                 "auth_status",
@@ -507,10 +766,14 @@ class GuardTests(unittest.TestCase):
         )
         self.assertIn("status", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("limit", tools["list_my_tasks"].parameters["properties"])
+        self.assertIn("milestone", tools["list_my_tasks"].parameters["properties"])
+        self.assertIn("include_all", tools["list_my_tasks"].parameters["properties"])
+        self.assertIn("date_from", tools["list_milestones"].parameters["properties"])
+        self.assertTrue(tools["list_milestones"].annotations.read_only_hint)
         self.assertIn("task_id", tools["get_task"].parameters["properties"])
         self.assertIn("since", tools["list_completed_today"].parameters["properties"])
         self.assertIn("code", tools["confirm_auth_code"].parameters["properties"])
-        for name in ("list_my_tasks", "get_task", "list_completed_today", "auth_status"):
+        for name in ("list_my_tasks", "list_milestones", "get_task", "list_completed_today", "auth_status"):
             self.assertTrue(tools[name].annotations.read_only_hint)
             self.assertFalse(tools[name].annotations.destructive_hint)
         for name in ("send_auth_code", "confirm_auth_code"):
@@ -590,7 +853,7 @@ class SmsAuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyCodeRequired) as caught:
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         text = str(caught.exception)
         self.assertIn("confirm_auth_code", text)
         self.assertIn(MASKED_PHONE, text)
@@ -631,7 +894,7 @@ class SmsAuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyCodeRequired):
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         resent = client.send_auth_code()
         self.assertTrue(resent["sent"])
         self.assertEqual(resent["phone"], MASKED_PHONE)
@@ -650,7 +913,7 @@ class SmsAuthTests(unittest.TestCase):
             {"Идентификатор": "vldn_type(auth)_newer", "Код": "123456"},
         )
         self.assertEqual(confirm["headers"]["X-SBISSessionID"], PENDING_SESSION)
-        result = client.list_my_tasks(limit=1)
+        result = client.list_my_tasks_legacy(limit=1)
         self.assertEqual(result["count"], 1)
         self.assertEqual(transport.calls[4]["headers"]["X-SBISSessionID"], "sid-after-confirm")
         self.assertEqual(transport.calls[4]["body"]["method"], "СБИС.СписокЗадач")
@@ -668,9 +931,9 @@ class SmsAuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyCodeRequired):
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         client.confirm_auth_code("1234")
-        client.list_my_tasks(limit=1)
+        client.list_my_tasks_legacy(limit=1)
         self.assertEqual(transport.calls[3]["headers"]["X-SBISSessionID"], PENDING_SESSION)
 
     def test_wrong_code_keeps_the_challenge_and_hides_secrets(self) -> None:
@@ -694,7 +957,7 @@ class SmsAuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyCodeRequired):
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         with self.assertRaises(SabyAuthError) as caught:
             client.confirm_auth_code("123456")
         text = str(caught.exception)
@@ -713,7 +976,7 @@ class SmsAuthTests(unittest.TestCase):
         )
         client = SabyClient(config(), transport)
         with self.assertRaises(SabyAuthError) as caught:
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
         self.assertIn("does not call", str(caught.exception))
         self.assertEqual(len(transport.calls), 1)
         self.assertNotIn(PENDING_SESSION, str(caught.exception))
@@ -780,7 +1043,7 @@ class SessionFileTests(unittest.TestCase):
                 [envelope({"Документ": [document()], "Навигация": {"ЕстьЕще": "Нет"}})]
             )
             client = SabyClient(config(), transport, session_store=store)
-            result = client.list_my_tasks(limit=1)
+            result = client.list_my_tasks_legacy(limit=1)
             self.assertEqual(result["tasks"][0]["id"], "doc-1")
             self.assertEqual(len(transport.calls), 1)
             self.assertEqual(transport.calls[0]["headers"]["X-SBISSessionID"], "sid-stored")
@@ -796,7 +1059,7 @@ class SessionFileTests(unittest.TestCase):
             transport = ScriptedTransport([twofa_error(), envelope("vldn_type(auth)_new")])
             client = SabyClient(config(), transport, session_store=store)
             with self.assertRaises(SabyCodeRequired):
-                client.list_my_tasks(limit=1)
+                client.list_my_tasks_legacy(limit=1)
             self.assertFalse(path.exists())
             self.assertIsNone(client.session_id)
 
@@ -809,7 +1072,7 @@ class SessionFileTests(unittest.TestCase):
             )
             client = SabyClient(config(), transport, session_store=store)
             with self.assertRaises(SabyCodeRequired):
-                client.list_my_tasks(limit=1)
+                client.list_my_tasks_legacy(limit=1)
             client.confirm_auth_code("9999")
             self.assertEqual(store.load(), "sid-confirmed")
             self.assertNotIn("sid-confirmed", json.dumps(client.auth_status()))
@@ -817,7 +1080,7 @@ class SessionFileTests(unittest.TestCase):
                 [envelope({"Документ": [], "Навигация": {"ЕстьЕще": "Нет"}})]
             )
             revived = SabyClient(config(), follow, session_store=server.SessionStore(path))
-            revived.list_my_tasks(limit=1)
+            revived.list_my_tasks_legacy(limit=1)
             self.assertEqual(follow.calls[0]["headers"]["X-SBISSessionID"], "sid-confirmed")
             self.assertEqual(follow.calls[0]["body"]["method"], "СБИС.СписокЗадач")
 
@@ -830,7 +1093,7 @@ class SessionFileTests(unittest.TestCase):
             )
             client = SabyClient(config(), transport, session_store=store)
             with self.assertRaises(SabyCodeRequired):
-                client.list_my_tasks(limit=1)
+                client.list_my_tasks_legacy(limit=1)
             client.confirm_auth_code("9999")
             self.assertEqual(store.load(), PENDING_SESSION)
 
@@ -848,7 +1111,7 @@ class SessionFileTests(unittest.TestCase):
             )
             client = SabyClient(config(), transport, session_store=store)
             self.assertEqual(client.session_id, "sid-old")
-            client.list_my_tasks(limit=1)
+            client.list_my_tasks_legacy(limit=1)
             self.assertEqual(store.load(), "sid-new")
             self.assertEqual(transport.calls[2]["headers"]["X-SBISSessionID"], "sid-new")
 
@@ -862,7 +1125,7 @@ class SessionFileTests(unittest.TestCase):
             )
             client = SabyClient(config(), transport, session_store=store)
             with self.assertRaises(SabyCodeRequired) as caught:
-                client.list_my_tasks(limit=1)
+                client.list_my_tasks_legacy(limit=1)
             self.assertIn("confirm_auth_code", str(caught.exception))
             self.assertFalse(path.exists())
             self.assertIsNone(store.load())
