@@ -12,9 +12,12 @@ No network. A scripted transport returns canned JSON-RPC envelopes.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -27,6 +30,7 @@ from server import (
     SabyApiError,
     SabyAuthError,
     SabyClient,
+    SabyCodeRequired,
     SabyConfig,
 )
 
@@ -476,6 +480,8 @@ class GuardTests(unittest.TestCase):
             READ_ONLY_METHODS,
             {
                 "СБИС.Аутентифицировать",
+                "СБИС.ОтправитьКодАутентификации",
+                "СБИС.ПодтвердитьВход",
                 "СБИС.СписокЗадач",
                 "СБИС.ПрочитатьДокумент",
                 "СБИС.СписокИзменений",
@@ -488,14 +494,28 @@ class GuardTests(unittest.TestCase):
 
     def test_registered_tools_are_read_only(self) -> None:
         tools = {tool.name: tool for tool in server.mcp._tool_manager.list_tools()}
-        self.assertEqual(set(tools), {"list_my_tasks", "get_task", "list_completed_today"})
+        self.assertEqual(
+            set(tools),
+            {
+                "list_my_tasks",
+                "get_task",
+                "list_completed_today",
+                "auth_status",
+                "send_auth_code",
+                "confirm_auth_code",
+            },
+        )
         self.assertIn("status", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("limit", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("task_id", tools["get_task"].parameters["properties"])
         self.assertIn("since", tools["list_completed_today"].parameters["properties"])
-        for tool in tools.values():
-            self.assertTrue(tool.annotations.read_only_hint)
-            self.assertFalse(tool.annotations.destructive_hint)
+        self.assertIn("code", tools["confirm_auth_code"].parameters["properties"])
+        for name in ("list_my_tasks", "get_task", "list_completed_today", "auth_status"):
+            self.assertTrue(tools[name].annotations.read_only_hint)
+            self.assertFalse(tools[name].annotations.destructive_hint)
+        for name in ("send_auth_code", "confirm_auth_code"):
+            self.assertFalse(tools[name].annotations.read_only_hint)
+            self.assertFalse(tools[name].annotations.destructive_hint)
 
     def test_tool_error_includes_the_auth_message(self) -> None:
         server.set_client(None)
@@ -522,6 +542,570 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertIn("Починить отчёт", result.content[0].text)
         self.assertIn("смотрю логи", result.content[0].text)
+
+
+PENDING_SESSION = "pending-session-secret"
+PENDING_IDENTIFIER = "vldn_type(auth)_old"
+MASKED_PHONE = "+7 *** ** 12"
+
+
+def twofa_error(
+    *,
+    identifier: str = PENDING_IDENTIFIER,
+    session: str = PENDING_SESSION,
+    phone: str = MASKED_PHONE,
+    message: str = "Код будет отправлен",
+    status: int = 200,
+    send_method: str = "СБИС.ОтправитьКодАутентификации",
+    check_method: str = "СБИС.ПодтвердитьВход",
+) -> tuple[int, Any]:
+    return (
+        status,
+        {
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32000,
+                "message": "Требуется подтверждение действия",
+                "data": {
+                    "classid": "{00000000-0000-0000-0000-1FA000001002}",
+                    "addinfo": {
+                        "Сообщение": message,
+                        "Телефон": phone,
+                        "Идентификатор": identifier,
+                        "МетодОтправкиКодаПодтверждения": send_method,
+                        "МетодПроверкиКодаИсключения": check_method,
+                        "ИдентификаторСессии": session,
+                    },
+                },
+            },
+            "id": 1,
+        },
+    )
+
+
+class SmsAuthTests(unittest.TestCase):
+    def test_task_tool_sends_one_code_and_names_the_next_step(self) -> None:
+        transport = ScriptedTransport(
+            [twofa_error(status=500), envelope("vldn_type(auth)_new")]
+        )
+        client = SabyClient(config(), transport)
+        with self.assertRaises(SabyCodeRequired) as caught:
+            client.list_my_tasks(limit=1)
+        text = str(caught.exception)
+        self.assertIn("confirm_auth_code", text)
+        self.assertIn(MASKED_PHONE, text)
+        self.assertIn("send_auth_code", text)
+        self.assertNotIn(PENDING_SESSION, text)
+        self.assertNotIn(PENDING_IDENTIFIER, text)
+        self.assertNotIn("vldn_type(auth)_new", text)
+        self.assertNotIn("secret-pass", text)
+        self.assertEqual(len(transport.calls), 2)
+        auth, send = transport.calls
+        self.assertEqual(auth["body"]["method"], "СБИС.Аутентифицировать")
+        self.assertNotIn("X-SBISSessionID", auth["headers"])
+        self.assertEqual(send["url"], "https://online.saby.ru/auth/service/")
+        self.assertEqual(send["body"]["method"], "СБИС.ОтправитьКодАутентификации")
+        self.assertEqual(send["body"]["params"], {"Идентификатор": PENDING_IDENTIFIER})
+        self.assertNotIn("Параметр", send["body"]["params"])
+        self.assertEqual(send["headers"]["X-SBISSessionID"], PENDING_SESSION)
+        self.assertNotIn("secret-pass", json.dumps(send["body"]))
+        status = client.auth_status()
+        self.assertFalse(status["logged_in"])
+        self.assertTrue(status["code_required"])
+        self.assertEqual(status["phone"], MASKED_PHONE)
+        self.assertTrue(status["code_sent"])
+        self.assertNotIn(PENDING_SESSION, json.dumps(status))
+        with self.assertRaises(SabyCodeRequired):
+            client.get_task("doc-1")
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_resend_replaces_the_identifier_and_confirm_uses_it(self) -> None:
+        transport = ScriptedTransport(
+            [
+                twofa_error(),
+                envelope("vldn_type(auth)_new"),
+                envelope("vldn_type(auth)_newer"),
+                envelope("sid-after-confirm"),
+                envelope({"Документ": [document()], "Навигация": {"ЕстьЕще": "Нет"}}),
+            ]
+        )
+        client = SabyClient(config(), transport)
+        with self.assertRaises(SabyCodeRequired):
+            client.list_my_tasks(limit=1)
+        resent = client.send_auth_code()
+        self.assertTrue(resent["sent"])
+        self.assertEqual(resent["phone"], MASKED_PHONE)
+        self.assertNotIn(PENDING_SESSION, json.dumps(resent))
+        resend = transport.calls[2]
+        self.assertEqual(resend["body"]["params"], {"Идентификатор": "vldn_type(auth)_new"})
+        self.assertEqual(resend["headers"]["X-SBISSessionID"], PENDING_SESSION)
+        self.assertNotIn("Параметр", resend["body"]["params"])
+        confirmed = client.confirm_auth_code("12 34-56")
+        self.assertEqual(confirmed, {"ok": True, "logged_in": True, "code_required": False})
+        confirm = transport.calls[3]
+        self.assertEqual(confirm["url"], "https://online.saby.ru/auth/service/")
+        self.assertEqual(confirm["body"]["method"], "СБИС.ПодтвердитьВход")
+        self.assertEqual(
+            confirm["body"]["params"],
+            {"Идентификатор": "vldn_type(auth)_newer", "Код": "123456"},
+        )
+        self.assertEqual(confirm["headers"]["X-SBISSessionID"], PENDING_SESSION)
+        result = client.list_my_tasks(limit=1)
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(transport.calls[4]["headers"]["X-SBISSessionID"], "sid-after-confirm")
+        self.assertEqual(transport.calls[4]["body"]["method"], "СБИС.СписокЗадач")
+        self.assertNotIn("sid-after-confirm", json.dumps(result))
+        self.assertTrue(client.auth_status()["logged_in"])
+
+    def test_confirm_without_a_string_result_keeps_the_challenge_session(self) -> None:
+        transport = ScriptedTransport(
+            [
+                twofa_error(),
+                envelope("vldn_type(auth)_new"),
+                envelope(None),
+                envelope({"Документ": [], "Навигация": {"ЕстьЕще": "Нет"}}),
+            ]
+        )
+        client = SabyClient(config(), transport)
+        with self.assertRaises(SabyCodeRequired):
+            client.list_my_tasks(limit=1)
+        client.confirm_auth_code("1234")
+        client.list_my_tasks(limit=1)
+        self.assertEqual(transport.calls[3]["headers"]["X-SBISSessionID"], PENDING_SESSION)
+
+    def test_wrong_code_keeps_the_challenge_and_hides_secrets(self) -> None:
+        transport = ScriptedTransport(
+            [
+                twofa_error(),
+                envelope("vldn_type(auth)_new"),
+                (
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {
+                            "code": -32000,
+                            "message": "неверный код 123456 " + PENDING_SESSION,
+                            "data": {"addinfo": {"ИдентификаторСессии": PENDING_SESSION}},
+                        },
+                        "id": 1,
+                    },
+                ),
+            ]
+        )
+        client = SabyClient(config(), transport)
+        with self.assertRaises(SabyCodeRequired):
+            client.list_my_tasks(limit=1)
+        with self.assertRaises(SabyAuthError) as caught:
+            client.confirm_auth_code("123456")
+        text = str(caught.exception)
+        self.assertIn("rejected the confirmation code", text)
+        self.assertIn("send_auth_code", text)
+        self.assertNotIn("123456", text)
+        self.assertNotIn(PENDING_SESSION, text)
+        self.assertNotIn("vldn_type(auth)_new", text)
+        self.assertNotIn("secret-pass", text)
+        self.assertTrue(client.auth_status()["code_required"])
+        self.assertIsNone(client.session_id)
+
+    def test_unknown_sms_method_is_not_called(self) -> None:
+        transport = ScriptedTransport(
+            [twofa_error(send_method="СБИС.ЗаписатьДокумент")]
+        )
+        client = SabyClient(config(), transport)
+        with self.assertRaises(SabyAuthError) as caught:
+            client.list_my_tasks(limit=1)
+        self.assertIn("does not call", str(caught.exception))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertNotIn(PENDING_SESSION, str(caught.exception))
+
+    def test_send_without_a_challenge_starts_login(self) -> None:
+        transport = ScriptedTransport([twofa_error(), envelope("vldn_type(auth)_new")])
+        client = SabyClient(config(), transport)
+        result = client.send_auth_code()
+        self.assertTrue(result["code_required"])
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["phone"], MASKED_PHONE)
+        self.assertEqual(len(transport.calls), 2)
+
+    def test_send_stores_a_session_when_sms_is_not_required(self) -> None:
+        transport = ScriptedTransport([envelope("sid-direct")])
+        client = SabyClient(config(), transport)
+        result = client.send_auth_code()
+        self.assertTrue(result["logged_in"])
+        self.assertFalse(result["sent"])
+        self.assertNotIn("sid-direct", json.dumps(result))
+        self.assertEqual(client.session_id, "sid-direct")
+
+    def test_confirm_before_login_explains_the_order(self) -> None:
+        client = SabyClient(config(), ScriptedTransport([]))
+        with self.assertRaises(SabyAuthError) as caught:
+            client.confirm_auth_code("1234")
+        self.assertIn("send_auth_code", str(caught.exception))
+
+    def test_code_must_be_digits(self) -> None:
+        client = SabyClient(config(), ScriptedTransport([]))
+        with self.assertRaises(ValueError):
+            client.confirm_auth_code("12ab")
+        with self.assertRaises(ValueError):
+            client.confirm_auth_code("   ")
+
+    def test_tool_error_tells_the_client_to_ask_for_the_code(self) -> None:
+        transport = ScriptedTransport([twofa_error(), envelope("vldn_type(auth)_new")])
+        client = SabyClient(config(), transport)
+        server.set_client(client)
+        try:
+            with self.assertRaises(ToolError) as caught:
+                asyncio.run(server.mcp.call_tool("list_my_tasks", {"limit": 1}))
+        finally:
+            server.set_client(None)
+        text = str(caught.exception)
+        self.assertIn("Ask the user", text)
+        self.assertIn("confirm_auth_code", text)
+        self.assertIn(MASKED_PHONE, text)
+        self.assertNotIn(PENDING_SESSION, text)
+        self.assertNotIn("secret-pass", text)
+
+
+class SessionFileTests(unittest.TestCase):
+    def test_roundtrip_permissions_and_reload_skips_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            store.save("sid-stored")
+            self.assertEqual(store.load(), "sid-stored")
+            if os.name == "posix":
+                self.assertTrue(path.read_bytes().startswith(server.PLAIN_SESSION_PREFIX))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            transport = ScriptedTransport(
+                [envelope({"Документ": [document()], "Навигация": {"ЕстьЕще": "Нет"}})]
+            )
+            client = SabyClient(config(), transport, session_store=store)
+            result = client.list_my_tasks(limit=1)
+            self.assertEqual(result["tasks"][0]["id"], "doc-1")
+            self.assertEqual(len(transport.calls), 1)
+            self.assertEqual(transport.calls[0]["headers"]["X-SBISSessionID"], "sid-stored")
+            self.assertNotIn("sid-stored", json.dumps(client.auth_status()))
+            store.clear()
+            self.assertFalse(path.exists())
+            self.assertIsNone(store.load())
+
+    def test_sms_challenge_is_not_written(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            transport = ScriptedTransport([twofa_error(), envelope("vldn_type(auth)_new")])
+            client = SabyClient(config(), transport, session_store=store)
+            with self.assertRaises(SabyCodeRequired):
+                client.list_my_tasks(limit=1)
+            self.assertFalse(path.exists())
+            self.assertIsNone(client.session_id)
+
+    def test_confirm_persists_the_session_for_the_next_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            transport = ScriptedTransport(
+                [twofa_error(), envelope("vldn_type(auth)_new"), envelope("sid-confirmed")]
+            )
+            client = SabyClient(config(), transport, session_store=store)
+            with self.assertRaises(SabyCodeRequired):
+                client.list_my_tasks(limit=1)
+            client.confirm_auth_code("9999")
+            self.assertEqual(store.load(), "sid-confirmed")
+            self.assertNotIn("sid-confirmed", json.dumps(client.auth_status()))
+            follow = ScriptedTransport(
+                [envelope({"Документ": [], "Навигация": {"ЕстьЕще": "Нет"}})]
+            )
+            revived = SabyClient(config(), follow, session_store=server.SessionStore(path))
+            revived.list_my_tasks(limit=1)
+            self.assertEqual(follow.calls[0]["headers"]["X-SBISSessionID"], "sid-confirmed")
+            self.assertEqual(follow.calls[0]["body"]["method"], "СБИС.СписокЗадач")
+
+    def test_null_confirm_result_persists_the_challenge_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            transport = ScriptedTransport(
+                [twofa_error(), envelope("vldn_type(auth)_new"), envelope(None)]
+            )
+            client = SabyClient(config(), transport, session_store=store)
+            with self.assertRaises(SabyCodeRequired):
+                client.list_my_tasks(limit=1)
+            client.confirm_auth_code("9999")
+            self.assertEqual(store.load(), PENDING_SESSION)
+
+    def test_expired_session_is_replaced_on_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            store.save("sid-old")
+            transport = ScriptedTransport(
+                [
+                    (401, "Not authorized"),
+                    envelope("sid-new"),
+                    envelope({"Документ": [], "Навигация": {"ЕстьЕще": "Нет"}}),
+                ]
+            )
+            client = SabyClient(config(), transport, session_store=store)
+            self.assertEqual(client.session_id, "sid-old")
+            client.list_my_tasks(limit=1)
+            self.assertEqual(store.load(), "sid-new")
+            self.assertEqual(transport.calls[2]["headers"]["X-SBISSessionID"], "sid-new")
+
+    def test_expired_session_then_sms_clears_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path)
+            store.save("sid-old")
+            transport = ScriptedTransport(
+                [(401, "Not authorized"), twofa_error(), envelope("vldn_type(auth)_new")]
+            )
+            client = SabyClient(config(), transport, session_store=store)
+            with self.assertRaises(SabyCodeRequired) as caught:
+                client.list_my_tasks(limit=1)
+            self.assertIn("confirm_auth_code", str(caught.exception))
+            self.assertFalse(path.exists())
+            self.assertIsNone(store.load())
+            self.assertTrue(client.auth_status()["code_required"])
+
+    def test_custom_protector_hides_the_id_and_roundtrips(self) -> None:
+        def protect(data: bytes) -> bytes:
+            return bytes(byte ^ 0xA5 for byte in data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            store = server.SessionStore(path, protect=protect, unprotect=protect)
+            store.save("sid-hidden-value")
+            raw = path.read_bytes()
+            self.assertTrue(raw.startswith(server.DPAPI_SESSION_PREFIX))
+            self.assertNotIn(b"sid-hidden-value", raw)
+            self.assertEqual(store.load(), "sid-hidden-value")
+
+    def test_dpapi_file_is_refused_on_this_platform(self) -> None:
+        if os.name == "nt":
+            self.skipTest("Windows can decrypt a DPAPI session file.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session"
+            path.write_bytes(server.DPAPI_SESSION_PREFIX + b"not-the-session")
+            store = server.SessionStore(path)
+            with self.assertRaises(SabyAuthError) as caught:
+                store.load()
+            self.assertIn("DPAPI", str(caught.exception))
+            self.assertNotIn("not-the-session", str(caught.exception))
+
+    def test_session_path_from_env_and_defaults(self) -> None:
+        custom = server.session_file_from_env({"SABY_SESSION_FILE": "~/saby-session"})
+        self.assertEqual(custom, Path.home() / "saby-session")
+        windows = server.default_session_path(
+            {"LOCALAPPDATA": r"C:\Users\ivan\AppData\Local"},
+            platform="win32",
+            home=Path("/home/ivan"),
+        )
+        self.assertEqual(
+            windows,
+            Path(r"C:\Users\ivan\AppData\Local") / "saby-tasks-mcp" / "session",
+        )
+        linux = server.default_session_path(
+            {"XDG_DATA_HOME": "/data"},
+            platform="linux",
+            home=Path("/home/ivan"),
+        )
+        self.assertEqual(linux, Path("/data/saby-tasks-mcp/session"))
+
+    def test_dotenv_fills_gaps_and_does_not_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                "\n".join(
+                    [
+                        "# comment",
+                        "SABY_LOGIN=from-file",
+                        "export SABY_PASSWORD='from-file'",
+                        'SABY_ACCOUNT="900"',
+                        "SABY_MCP_TOKEN=already-set-should-stay",
+                        "NOT A LINE",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = {"SABY_LOGIN": "already", "SABY_MCP_TOKEN": ""}
+            server.load_dotenv(path, env)
+            self.assertEqual(env["SABY_LOGIN"], "already")
+            self.assertEqual(env["SABY_PASSWORD"], "from-file")
+            self.assertEqual(env["SABY_ACCOUNT"], "900")
+            self.assertEqual(env["SABY_MCP_TOKEN"], "already-set-should-stay")
+
+
+class HttpAuthTests(unittest.TestCase):
+    def test_http_mode_refuses_a_missing_or_short_token(self) -> None:
+        secret = "short-token-value"
+        with self.assertRaises(SystemExit) as caught:
+            server.activate([], {"SABY_MCP_TRANSPORT": "http", "SABY_MCP_TOKEN": secret})
+        self.assertIn("SABY_MCP_TOKEN", str(caught.exception))
+        self.assertNotIn(secret, str(caught.exception))
+        with self.assertRaises(SystemExit):
+            server.activate([], {"SABY_MCP_TRANSPORT": "http"})
+        with self.assertRaises(SystemExit):
+            server.activate([], {"SABY_MCP_TRANSPORT": "http", "SABY_MCP_TOKEN": "x" * 31})
+        with self.assertRaises(SystemExit):
+            server.activate([], {"SABY_MCP_TRANSPORT": "http", "SABY_MCP_TOKEN": ("y" * 32) + " z"})
+
+    def test_defaults_and_flag_override(self) -> None:
+        defaults = server.resolve_serve_settings([], {})
+        self.assertEqual(defaults.transport, "stdio")
+        self.assertEqual(defaults.host, "127.0.0.1")
+        self.assertEqual(defaults.port, 8765)
+        token = "a" * 32
+        http = server.activate([], {"SABY_MCP_TRANSPORT": "streamable-http", "SABY_MCP_TOKEN": token})
+        self.assertEqual(http.transport, "http")
+        self.assertEqual(http.token, token)
+        self.assertEqual(http.host, "127.0.0.1")
+        self.assertEqual(http.port, 8765)
+        overridden = server.activate(
+            ["--transport", "stdio", "--host", "127.0.0.1", "--port", "9000"],
+            {
+                "SABY_MCP_TRANSPORT": "http",
+                "SABY_MCP_HOST": "0.0.0.0",
+                "SABY_MCP_PORT": "1",
+                "SABY_MCP_TOKEN": token,
+            },
+        )
+        self.assertEqual(overridden.transport, "stdio")
+        self.assertEqual(overridden.host, "127.0.0.1")
+        self.assertEqual(overridden.port, 9000)
+        self.assertNotIn(token, repr(overridden))
+
+    def test_token_compare(self) -> None:
+        good = "b" * 40
+        self.assertTrue(server.token_matches(good, good))
+        self.assertFalse(server.token_matches(good, "c" * 40))
+        self.assertFalse(server.token_matches(good, good + "x"))
+        self.assertFalse(server.token_matches("", good))
+        self.assertFalse(server.token_matches("Bearer " + good, good))
+
+    def test_bearer_middleware_rejects_and_accepts(self) -> None:
+        token = "d" * 32
+        seen: list[str] = []
+
+        async def ok_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            del receive
+            seen.append(scope["path"])
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        app = server.BearerTokenMiddleware(ok_app, token)
+
+        async def statuses() -> list[tuple[int, str]]:
+            found = []
+            for headers in (
+                {},
+                {"authorization": "Basic " + token},
+                {"authorization": "Bearer " + ("e" * 32)},
+                {"authorization": "Bearer " + token},
+            ):
+                found.append(await _asgi_status(app, headers))
+            return found
+
+        results = asyncio.run(statuses())
+        self.assertEqual([item[0] for item in results], [401, 401, 401, 204])
+        self.assertIn("Bearer", results[0][1])
+        self.assertNotIn("resource_metadata", results[0][1])
+        self.assertEqual(seen, ["/mcp"])
+        self.assertNotIn(token, repr(app))
+
+    def test_streamable_app_requires_the_bearer_on_the_mcp_path(self) -> None:
+        from starlette.testclient import TestClient
+
+        token = "f" * 48
+        app = server.build_http_app(token, host="127.0.0.1", allowed_hosts=[])
+        paths = [getattr(route, "path", None) for route in app.routes]
+        self.assertIn("/mcp", paths)
+        with TestClient(app) as client:
+            denied = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            self.assertEqual(denied.status_code, 401)
+            self.assertIn("Bearer", denied.headers.get("www-authenticate", ""))
+            self.assertNotIn("resource_metadata", denied.headers.get("www-authenticate", ""))
+            wrong = client.get(
+                "/not-a-route",
+                headers={"Authorization": "Bearer " + ("g" * 48)},
+            )
+            self.assertEqual(wrong.status_code, 401)
+            opened = client.get("/not-a-route", headers={"Authorization": "Bearer " + token})
+            self.assertEqual(opened.status_code, 404)
+
+    def test_tunnel_host_is_allowed_until_an_allowlist_is_set(self) -> None:
+        from mcp.server.transport_security import TransportSecurityMiddleware
+        from starlette.requests import Request
+
+        def request_for(host: str) -> Request:
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/mcp",
+                "raw_path": b"/mcp",
+                "query_string": b"",
+                "headers": [
+                    (b"host", host.encode("ascii")),
+                    (b"content-type", b"application/json"),
+                ],
+                "client": ("127.0.0.1", 1),
+                "server": ("127.0.0.1", 8765),
+            }
+            return Request(scope)
+
+        async def check() -> tuple[Any, Any, Any]:
+            open_gate = TransportSecurityMiddleware(server.transport_security_for([]))
+            closed = TransportSecurityMiddleware(
+                server.transport_security_for(["xyz.trycloudflare.com"])
+            )
+            tunnel = await open_gate.validate_request(
+                request_for("xyz.trycloudflare.com"), is_post=True
+            )
+            allowed = await closed.validate_request(
+                request_for("xyz.trycloudflare.com"), is_post=True
+            )
+            rejected = await closed.validate_request(request_for("evil.example"), is_post=True)
+            return tunnel, allowed, rejected
+
+        tunnel, allowed, rejected = asyncio.run(check())
+        self.assertIsNone(tunnel)
+        self.assertIsNone(allowed)
+        self.assertIsNotNone(rejected)
+        self.assertEqual(rejected.status_code, 421)
+
+
+async def _asgi_status(app: Any, headers: dict[str, str]) -> tuple[int, str]:
+    status: dict[str, Any] = {}
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            status["code"] = message["status"]
+            pairs = []
+            for key, value in message.get("headers", []):
+                pairs.append(key.decode("latin-1") + ": " + value.decode("latin-1"))
+            status["headers"] = "\n".join(pairs)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": [(key.encode("latin-1"), value.encode("latin-1")) for key, value in headers.items()],
+        "client": ("127.0.0.1", 9),
+        "server": ("127.0.0.1", 8765),
+    }
+    await app(scope, receive, send)
+    return int(status["code"]), str(status.get("headers", ""))
 
 
 if __name__ == "__main__":
