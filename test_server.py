@@ -16,7 +16,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -32,6 +32,9 @@ from server import (
     SabyClient,
     SabyCodeRequired,
     SabyConfig,
+    clip,
+    iso_moment,
+    rich_text_plain,
 )
 
 
@@ -347,7 +350,7 @@ class ListTests(unittest.TestCase):
 TASK_COLUMNS = [
     "@Документ", "Начало", "ПорНомер", "Дата", "Номер", "Удален", "ДокументРасширение.Срок",
     "ДокументРасширение.Название", "ЧислоПодзадач", "КоличествоВложений", "Лицо.Название",
-    "РП.Документ", "РП.ПоляДляРендера",
+    "РП.Документ", "РП.ПоляДляРендера", "ПапкаДокументов.Название",
 ]
 DOC_COLUMNS = [{"n": "ИдО", "t": "Строка"}, {"n": "Состояние", "t": "Запись"}, {"n": "Пометки", "t": "Запись"}]
 STATE_FORMAT = [{"n": "Обработка", "t": "Запись"}]
@@ -362,7 +365,8 @@ MARKS_FORMAT = [{"n": "Важный", "t": "Логическое"}]
 
 
 def task_row(doc_id: int, started: str, *, milestone: dict[str, Any] | None = None,
-             stage: str = "Выполнение", first_use: bool = True) -> list[Any]:
+             stage: str = "Выполнение", first_use: bool = True, folder: str | None = None,
+             comment: dict[str, Any] | None = None) -> list[Any]:
     """One row shaped like «Задача.Список». Later rows reuse record formats by `f` only."""
 
     def record(fid: int, values: list[Any], schema: list[dict[str, str]]) -> dict[str, Any]:
@@ -383,9 +387,10 @@ def task_row(doc_id: int, started: str, *, milestone: dict[str, Any] | None = No
         "ВехаДокумента": milestone or {},
         "НазваниеРегламента": "Задача в разработку",
         "Срок": {"Дата": "2026-12-08T23:59:00", "Просрочено": False},
+        "ПредыдущееСостояние": comment,
     }
     return [doc_id, started, 1000 + doc_id, "2026-12-01", str(doc_id), False, "2026-12-08 23:59:00+03", None, 2, 1,
-            "Петров Пётр", document, fields]
+            "Петров Пётр", document, fields, folder]
 
 
 def task_result(rows: list[list[Any]], more: bool) -> dict[str, Any]:
@@ -723,6 +728,329 @@ class CompletedTests(unittest.TestCase):
         self.assertEqual(transport.calls, [])
 
 
+
+class TextHelperTests(unittest.TestCase):
+    def test_rich_text_is_flattened(self) -> None:
+        raw = json.dumps(
+            [["p", {"version": "2"}, "Привет, "], ["p", {}, "как дела?"], ["a", {"href": "h"}, ["span", "https://x.test"]]],
+            ensure_ascii=False,
+        )
+        self.assertEqual(rich_text_plain(raw), "Привет, как дела? https://x.test")
+        self.assertEqual(rich_text_plain("просто  текст\nв две строки"), "просто текст в две строки")
+        self.assertIsNone(rich_text_plain('[["p", {"version": "2"}]]'))
+        self.assertIsNone(rich_text_plain(None))
+        self.assertEqual(rich_text_plain("[[сломано"), "[[сломано")
+
+    def test_moments_get_an_offset(self) -> None:
+        self.assertEqual(iso_moment("2026-12-07 11:54:57.734+03"), "2026-12-07T11:54:57+03:00")
+        self.assertEqual(iso_moment("2026-12-07T09:51:43"), "2026-12-07T09:51:43+03:00")
+        self.assertEqual(iso_moment("2026-12-07 11:54:57+05:30"), "2026-12-07T11:54:57+05:30")
+        self.assertIsNone(iso_moment("07.12.2026"))
+        self.assertIsNone(iso_moment(None))
+
+    def test_clip(self) -> None:
+        self.assertEqual(clip("abc", 5), "abc")
+        self.assertEqual(clip("abcdefgh", 5), "abcd…")
+        self.assertIsNone(clip(None, 5))
+
+
+class TaskFolderAndCommentTests(unittest.TestCase):
+    def rows(self) -> list[list[Any]]:
+        comment = {"Дата": "2026-12-07 09:51:43", "Текст": '[["p", {"version": "2"}, "уже на бою"]]', "Состояние": 2}
+        old = {"Дата": "2026-11-01 10:00:00", "Текст": "старое", "Состояние": 0}
+        return [
+            task_row(31, "2026-12-03 18:00:00.300000+03", folder="Мержи", comment=comment),
+            task_row(32, "2026-12-03 17:00:00.200000+03", folder="Ревью кода", comment=old),
+            task_row(33, "2026-12-03 16:00:00.100000+03"),
+        ]
+
+    def test_folder_is_always_there_and_counted(self) -> None:
+        client, _ = client_with([envelope(task_result(self.rows(), False))])
+        result = client.list_my_tasks()
+        self.assertEqual([task["folder"] for task in result["tasks"]], ["Мержи", "Ревью кода", None])
+        self.assertEqual(result["folders"], {"Мержи": 1, "Ревью кода": 1, "(без папки)": 1})
+        self.assertNotIn("last_comment", result["tasks"][0])
+
+    def test_folder_filter(self) -> None:
+        client, _ = client_with([envelope(task_result(self.rows(), False))])
+        result = client.list_my_tasks(folder=" мерж ")
+        self.assertEqual([task["id"] for task in result["tasks"]], ["31"])
+        self.assertEqual(result["total_in_saby"], 3)
+
+    def test_last_comment_is_opt_in_and_flattened(self) -> None:
+        client, _ = client_with([envelope(task_result(self.rows(), False))])
+        result = client.list_my_tasks(with_last_comment=True)
+        self.assertEqual(
+            result["tasks"][0]["last_comment"],
+            {"at": "2026-12-07T09:51:43+03:00", "author": "Петров Пётр", "text": "уже на бою", "state_code": 2},
+        )
+        self.assertIsNone(result["tasks"][2]["last_comment"])
+
+    def test_commented_since_filters_and_turns_the_comment_on(self) -> None:
+        client, _ = client_with([envelope(task_result(self.rows(), False))])
+        result = client.list_my_tasks(commented_since="2026-12-01")
+        self.assertEqual([task["id"] for task in result["tasks"]], ["31"])
+        self.assertIn("last_comment", result["tasks"][0])
+        with self.assertRaises(ValueError):
+            client_with([])[0].list_my_tasks(commented_since="вчера")
+
+    def test_long_comment_is_clipped(self) -> None:
+        comment = {"Дата": "2026-12-07 09:51:43", "Текст": "я" * 500, "Состояние": 0}
+        client, _ = client_with([envelope(task_result([task_row(41, "2026-12-03 18:00:00.1+03", comment=comment)], False))])
+        text = client.list_my_tasks(with_last_comment=True)["tasks"][0]["last_comment"]["text"]
+        self.assertEqual(len(text), server.COMMENT_SNIPPET_CHARS)
+        self.assertTrue(text.endswith("…"))
+
+
+DIALOG_COLUMNS = [
+    "theme", "themeType", "themeTitle", "themeUnreadCount", "themeDatetime", "themeParticipantsCount",
+    "themeParticipantsNames", "messageText", "messageDatetime", "messagePersonName", "messageIsOutgoing",
+    "messageFiles", "isImportant", "documentId", "documentName", "documentLink", "cursor",
+]
+
+
+def dialog_row(n: int, *, unread: int = 1, text: str | None = None, doc: bool = True) -> list[Any]:
+    body = text if text is not None else f"Сообщение номер {n}"
+    return [
+        f"theme-{n}", "dialog", None, unread, f"2026-12-07 11:{60 - n:02d}:57.734+03", 2, ["Иванов Иван"],
+        json.dumps([["p", {"version": "2"}, body]], ensure_ascii=False), f"2026-12-07 11:{60 - n:02d}:57.734+03",
+        "Петров Пётр", False, {"d": [["f"]] if n % 2 else [], "s": [], "_type": "recordset"}, False,
+        600000 + n if doc else None, f"Пункт плана {n}" if doc else None,
+        f"/opendoc.html?guid=guid-{n}" if doc else None, {"t": n},
+    ]
+
+
+def dialog_result(rows: list[list[Any]], more: bool, *, total_unread: int = 7, next_cursor: Any = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "s": [{"n": name, "t": "Строка"} for name in DIALOG_COLUMNS],
+        "d": rows,
+        "n": more,
+        "r": {"s": [{"n": "total_unread", "t": "Число целое"}], "d": [total_unread], "_type": "record"},
+        "_type": "recordset",
+    }
+    if next_cursor is not None:
+        result["m"] = {"s": [{"n": "nextPosition", "t": "JSON-объект"}], "d": [[next_cursor]], "_type": "record"}
+    return result
+
+
+class DialogTests(unittest.TestCase):
+    def test_request_shape_and_parsed_dialog(self) -> None:
+        client, transport = client_with([envelope(dialog_result([dialog_row(1, text="Привет " * 50)], False))])
+        result = client.list_unread_dialogs(snippet_chars=40)
+        call = transport.calls[0]
+        self.assertEqual(call["url"], "https://online.saby.ru/msg/service/")
+        self.assertEqual(call["body"]["method"], "MessageDialogs.List")
+        self.assertEqual(call["body"]["protocol"], 7)
+        self.assertEqual(call["headers"]["X-SBISSessionID"], "sid-existing")
+        flt = call["body"]["params"]["Фильтр"]
+        values = {col["n"]: value for col, value in zip(flt["s"], flt["d"])}
+        self.assertEqual(values["reestr"], 2)
+        self.assertIs(values["fromDialogs"], True)
+        self.assertEqual(call["body"]["params"]["Навигация"]["d"], ["forward", True, 20, None])
+        dialog = result["dialogs"][0]
+        self.assertEqual(dialog["id"], "theme-1")
+        self.assertEqual(dialog["unread"], 1)
+        self.assertEqual(dialog["updated"], "2026-12-07T11:59:57+03:00")
+        self.assertEqual(dialog["participants"], {"count": 2, "names": ["Иванов Иван"]})
+        self.assertEqual(dialog["last_message"]["author"], "Петров Пётр")
+        self.assertIs(dialog["last_message"]["outgoing"], False)
+        self.assertEqual(len(dialog["last_message"]["text"]), 40)
+        self.assertTrue(dialog["last_message"]["text"].endswith("…"))
+        self.assertEqual(dialog["last_message"]["files"], 1)
+        self.assertEqual(
+            dialog["document"],
+            {"id": "600001", "name": "Пункт плана 1", "url": "https://online.saby.ru/opendoc.html?guid=guid-1"},
+        )
+        self.assertEqual(result["unread_dialogs_total"], 7)
+        self.assertTrue(result["complete"])
+        self.assertFalse(result["has_more"])
+        self.assertEqual(result["count"], 1)
+
+    def test_dialog_without_a_document(self) -> None:
+        client, _ = client_with([envelope(dialog_result([dialog_row(2, doc=False)], False))])
+        self.assertIsNone(client.list_unread_dialogs()["dialogs"][0]["document"])
+
+    def test_default_snippet_is_200_characters(self) -> None:
+        client, _ = client_with([envelope(dialog_result([dialog_row(3, text="а" * 500)], False))])
+        self.assertEqual(len(client.list_unread_dialogs()["dialogs"][0]["last_message"]["text"]), 200)
+
+    def test_pages_continue_from_the_cursor(self) -> None:
+        page1 = [dialog_row(n) for n in range(1, 21)]
+        page2 = [dialog_row(n) for n in range(21, 26)]
+        cursor = {"k": "page-2"}
+        client, transport = client_with(
+            [envelope(dialog_result(page1, True, next_cursor=cursor)), envelope(dialog_result(page2, False))]
+        )
+        result = client.list_unread_dialogs(limit=100)
+        self.assertEqual(result["count"], 25)
+        self.assertEqual(result["pages_read"], 2)
+        self.assertTrue(result["complete"])
+        position = transport.calls[1]["body"]["params"]["Навигация"]["d"][3]
+        self.assertEqual(position["d"], [cursor])
+        self.assertEqual(position["f"], 1)
+
+    def test_cursor_falls_back_to_the_last_row(self) -> None:
+        page1 = [dialog_row(n) for n in range(1, 21)]
+        client, transport = client_with([envelope(dialog_result(page1, True)), envelope(dialog_result([], False))])
+        client.list_unread_dialogs()
+        position = transport.calls[1]["body"]["params"]["Навигация"]["d"][3]
+        self.assertEqual(position["d"], [{"t": 20}])
+
+    def test_limit_cuts_the_list(self) -> None:
+        page1 = [dialog_row(n) for n in range(1, 21)]
+        client, transport = client_with([envelope(dialog_result(page1, True, next_cursor={"k": 1}))])
+        result = client.list_unread_dialogs(limit=5)
+        self.assertEqual(result["count"], 5)
+        self.assertTrue(result["has_more"])
+        self.assertFalse(result["complete"])
+        self.assertEqual(len(transport.calls), 1)
+
+    def test_missing_cursor_stops_paging_and_says_not_complete(self) -> None:
+        row = dialog_row(1)
+        row[-1] = None
+        client, transport = client_with([envelope(dialog_result([row], True))])
+        result = client.list_unread_dialogs()
+        self.assertEqual(len(transport.calls), 1)
+        self.assertFalse(result["complete"])
+        self.assertTrue(result["has_more"])
+
+    def test_unread_only_drops_read_rows_and_all_uses_reestr_0(self) -> None:
+        rows = [dialog_row(1, unread=0), dialog_row(2, unread=3)]
+        client, transport = client_with([envelope(dialog_result(rows, False))])
+        self.assertEqual([d["id"] for d in client.list_unread_dialogs()["dialogs"]], ["theme-2"])
+        client, transport = client_with([envelope(dialog_result(rows, False))])
+        result = client.list_unread_dialogs(unread_only=False)
+        self.assertEqual(result["count"], 2)
+        flt = transport.calls[0]["body"]["params"]["Фильтр"]
+        self.assertEqual(dict(zip([c["n"] for c in flt["s"]], flt["d"]))["reestr"], 0)
+
+    def test_validation(self) -> None:
+        client, transport = client_with([])
+        for bad in ({"limit": 0}, {"limit": 101}, {"limit": True}, {"snippet_chars": 5}, {"snippet_chars": 5000}):
+            with self.assertRaises(ValueError):
+                client.list_unread_dialogs(**bad)
+        self.assertEqual(transport.calls, [])
+
+
+EVENT_COLUMNS = [
+    "event_uuid", "ДатаНачала", "ДатаОкончания", "ТекстБезРегламента", "НазваниеКалендаря", "ТипДокумента.Название",
+    "Автор.Название", "IsAuthor", "is_full_day", "Документ.ИдентификаторДокумента", "DataObject", "AddInfo",
+]
+
+
+def event(uid: str, start: str, end: str, title: str, *, mine: bool = True, guid: str | None = None,
+          people: int = 0, full_day: bool = False) -> list[Any]:
+    info = [{"FullName": f"Участник {i}"} for i in range(people)]
+    return [
+        uid, start, end, title + "\nвторая строка", "Рабочий календарь" if mine else "Дежурства", "Совещание" if guid else None,
+        "Родионов Е.А.", mine, full_day, guid,
+        {"ParticipantCount": people, "ParticipantsInfo": info}, {"auth_person_is_calendar_owner": mine},
+    ]
+
+
+def recordset(fid: int, schema: list[str], rows: list[list[Any]], *, first: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {"f": fid, "d": rows, "_type": "recordset"}
+    if first:
+        out["s"] = [{"n": name, "t": "Строка"} for name in schema]
+    return out
+
+
+DAY_COLUMNS = ["key", "hourEvents", "dayEvents"]
+
+
+def calendar_result(days: list[tuple[int, list[list[Any]], list[list[Any]]]]) -> dict[str, Any]:
+    day_rows = []
+    for index, (key, hours, whole) in enumerate(days):
+        day_rows.append([key, recordset(3, EVENT_COLUMNS, hours, first=index == 0), recordset(3, EVENT_COLUMNS, whole, first=False)])
+    grid = recordset(2, DAY_COLUMNS, day_rows, first=True)
+    return {
+        "s": [{"n": "key", "t": "Строка"}, {"n": "dynamicColumnsData", "t": "Выборка"}],
+        "d": [[1, grid]],
+        "_type": "recordset",
+        "f": 1,
+    }
+
+
+class CalendarTests(unittest.TestCase):
+    def test_request_shape_and_parsed_events(self) -> None:
+        hours = [
+            event("e2", "2026-12-07 13:30:00+03", "2026-12-07 14:00:00+03", "Мувер", guid="g-2", people=3),
+            event("e1", "2026-12-07 08:00:00+03", "2026-12-07 09:00:00+03", "Дежурный", mine=False),
+        ]
+        client, transport = client_with([envelope(calendar_result([(20261207, hours, [])]))])
+        result = client.list_calendar_events("2026-12-07")
+        call = transport.calls[0]
+        self.assertEqual(call["url"], "https://online.saby.ru/service/")
+        self.assertEqual(call["body"]["method"], "EventAggregator.EventListDayDynamic")
+        self.assertEqual(call["body"]["protocol"], 7)
+        flt = call["body"]["params"]["Фильтр"]
+        values = {col["n"]: value for col, value in zip(flt["s"], flt["d"])}
+        self.assertEqual(values["ShiftMinutes"], 180)
+        self.assertEqual(values["dynamicColumnsData"]["d"], [1, 20261207, "forward"])
+        self.assertEqual([e["id"] for e in result["events"]], ["e1", "e2"])
+        mover = result["events"][1]
+        self.assertEqual(mover["title"], "Мувер")
+        self.assertEqual(mover["start"], "2026-12-07T13:30:00+03:00")
+        self.assertEqual(mover["end"], "2026-12-07T14:00:00+03:00")
+        self.assertEqual(mover["type"], "Совещание")
+        self.assertTrue(mover["mine"])
+        self.assertEqual(mover["organizer"], "Родионов Е.А.")
+        self.assertEqual(mover["participants"], {"count": 3, "names": ["Участник 0", "Участник 1", "Участник 2"]})
+        self.assertEqual(mover["url"], "https://online.saby.ru/opendoc.html?guid=g-2&client=3")
+        self.assertFalse(result["events"][0]["mine"])
+        self.assertIsNone(result["events"][0]["url"])
+        self.assertEqual(result["by_day"], {"2026-12-07": 2})
+        self.assertTrue(result["complete"])
+
+    def test_default_is_today_and_one_day(self) -> None:
+        client, transport = client_with([envelope(calendar_result([]))])
+        result = client.list_calendar_events()
+        today = datetime.now(SABY_TZ).date()
+        self.assertEqual(result["from"], today.isoformat())
+        self.assertEqual(result["to"], today.isoformat())
+        flt = transport.calls[0]["body"]["params"]["Фильтр"]
+        self.assertEqual(flt["d"][2]["d"], [1, today.year * 10000 + today.month * 100 + today.day, "forward"])
+
+    def test_later_days_reuse_the_event_format_and_all_day_is_marked(self) -> None:
+        day1 = [event("a", "2026-12-07 10:00:00+03", "2026-12-07 11:00:00+03", "Первый")]
+        day2 = [event("b", "2026-12-08 09:00:00+03", "2026-12-08 10:00:00+03", "Второй")]
+        whole = [event("c", "2026-12-08 00:00:00+03", "2026-12-09 00:00:00+03", "Отпуск", full_day=True)]
+        client, _ = client_with([envelope(calendar_result([(20261207, day1, []), (20261208, day2, whole)]))])
+        result = client.list_calendar_events("2026-12-07", "2026-12-08")
+        self.assertEqual([(e["day"], e["title"], e["all_day"]) for e in result["events"]],
+                         [("2026-12-07", "Первый", False), ("2026-12-08", "Отпуск", True), ("2026-12-08", "Второй", False)])
+        self.assertEqual(result["by_day"], {"2026-12-07": 1, "2026-12-08": 2})
+
+    def test_long_range_is_read_in_chunks(self) -> None:
+        client, transport = client_with([envelope(calendar_result([])), envelope(calendar_result([]))])
+        result = client.list_calendar_events("2026-12-01", "2026-12-20")
+        positions = [call["body"]["params"]["Фильтр"]["d"][2]["d"] for call in transport.calls]
+        self.assertEqual(positions, [[14, 20261201, "forward"], [6, 20261215, "forward"]])
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["api"]["requests"], 2)
+
+    def test_only_mine(self) -> None:
+        hours = [
+            event("x", "2026-12-07 08:00:00+03", "2026-12-07 09:00:00+03", "Дежурный", mine=False),
+            event("y", "2026-12-07 10:00:00+03", "2026-12-07 11:00:00+03", "Свой"),
+        ]
+        client, _ = client_with([envelope(calendar_result([(20261207, hours, [])]))])
+        result = client.list_calendar_events("2026-12-07", only_mine=True)
+        self.assertEqual([e["id"] for e in result["events"]], ["y"])
+
+    def test_validation(self) -> None:
+        client, transport = client_with([])
+        for args in (("2026-12-08", "2026-12-07"), ("2026-12-01", "2027-02-01"), ("07.12.2026",)):
+            with self.assertRaises(ValueError):
+                client.list_calendar_events(*args)
+        self.assertEqual(transport.calls, [])
+
+    def test_unexpected_answer_is_an_api_error(self) -> None:
+        client, _ = client_with([envelope({"nothing": True})])
+        with self.assertRaises(SabyApiError):
+            client.list_calendar_events("2026-12-07")
+
+
 class GuardTests(unittest.TestCase):
     def test_write_method_never_hits_the_transport(self) -> None:
         client, transport = client_with([])
@@ -743,6 +1071,8 @@ class GuardTests(unittest.TestCase):
                 "СБИС.СписокИзменений",
                 "Задача.Список",
                 "Веха.СписокВех",
+                "MessageDialogs.List",
+                "EventAggregator.EventListDayDynamic",
             },
         )
         for name in READ_ONLY_METHODS:
@@ -757,6 +1087,8 @@ class GuardTests(unittest.TestCase):
             {
                 "list_my_tasks",
                 "list_milestones",
+                "list_unread_dialogs",
+                "list_calendar_events",
                 "get_task",
                 "list_completed_today",
                 "auth_status",
@@ -768,12 +1100,16 @@ class GuardTests(unittest.TestCase):
         self.assertIn("limit", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("milestone", tools["list_my_tasks"].parameters["properties"])
         self.assertIn("include_all", tools["list_my_tasks"].parameters["properties"])
+        for name in ("folder", "with_last_comment", "commented_since"):
+            self.assertIn(name, tools["list_my_tasks"].parameters["properties"])
+        self.assertIn("snippet_chars", tools["list_unread_dialogs"].parameters["properties"])
+        self.assertIn("date_from", tools["list_calendar_events"].parameters["properties"])
         self.assertIn("date_from", tools["list_milestones"].parameters["properties"])
         self.assertTrue(tools["list_milestones"].annotations.read_only_hint)
         self.assertIn("task_id", tools["get_task"].parameters["properties"])
         self.assertIn("since", tools["list_completed_today"].parameters["properties"])
         self.assertIn("code", tools["confirm_auth_code"].parameters["properties"])
-        for name in ("list_my_tasks", "list_milestones", "get_task", "list_completed_today", "auth_status"):
+        for name in ("list_my_tasks", "list_milestones", "list_unread_dialogs", "list_calendar_events", "get_task", "list_completed_today", "auth_status"):
             self.assertTrue(tools[name].annotations.read_only_hint)
             self.assertFalse(tools[name].annotations.destructive_hint)
         for name in ("send_auth_code", "confirm_auth_code"):

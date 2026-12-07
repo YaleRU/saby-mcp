@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -69,8 +70,13 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 TASK_LIST_METHOD = "Задача.Список"
 MILESTONE_LIST_METHOD = "Веха.СписокВех"
-# Internal methods of the Saby web UI. They are read-only list calls on /service/ with protocol 7.
-INTERNAL_METHODS = frozenset({TASK_LIST_METHOD, MILESTONE_LIST_METHOD})
+DIALOG_LIST_METHOD = "MessageDialogs.List"
+CALENDAR_LIST_METHOD = "EventAggregator.EventListDayDynamic"
+# Internal methods of the Saby web UI. They are read-only list calls with protocol 7.
+# Tasks, milestones and the calendar are on /service/, dialogs are on /msg/service/.
+INTERNAL_METHODS = frozenset(
+    {TASK_LIST_METHOD, MILESTONE_LIST_METHOD, DIALOG_LIST_METHOD, CALENDAR_LIST_METHOD}
+)
 INTERNAL_PROTOCOL = 7
 # The web UI fills «ВехаДокумента» only for pages up to a few hundred rows, so pages stay at 100.
 TASK_PAGE_SIZE = 100
@@ -78,6 +84,21 @@ MAX_TASK_PAGES = 50
 MILESTONE_LIMIT = 2000
 MAX_MILESTONE_REQUESTS = 120
 DEFAULT_MILESTONE_NAME = "online/inside"
+# The web page asks for 20 dialogs at a time. «reestr» is the list filter of the page:
+# 0 is all dialogs, 2 is «Непрочитанные».
+DIALOG_PAGE_SIZE = 20
+MAX_DIALOG_PAGES = 8
+MAX_DIALOGS = 100
+DIALOG_REESTR_ALL = 0
+DIALOG_REESTR_UNREAD = 2
+DEFAULT_SNIPPET_CHARS = 200
+NO_FOLDER = "(без папки)"
+MAX_SNIPPET_CHARS = 1000
+CALENDAR_CHUNK_DAYS = 14
+MAX_CALENDAR_DAYS = 31
+COMMENT_SNIPPET_CHARS = 200
+# Saby clock in minutes from UTC; the calendar returns local times for this shift.
+CALENDAR_SHIFT_MINUTES = 180
 
 READ_ONLY_METHODS = frozenset(
     {
@@ -89,6 +110,8 @@ READ_ONLY_METHODS = frozenset(
         "СБИС.СписокИзменений",
         TASK_LIST_METHOD,
         MILESTONE_LIST_METHOD,
+        DIALOG_LIST_METHOD,
+        CALENDAR_LIST_METHOD,
     }
 )
 AUTH_METHODS = frozenset(
@@ -129,6 +152,19 @@ INTERNAL_CAVEAT = (
     "измениться. Веха (ВехаДокумента) приходит только для страниц до нескольких сотен строк. "
     "person — второе лицо строки списка (обычно тот, кто поставил или передал задачу), это не "
     "подтверждённый автор. stage — активный этап регламента."
+)
+
+DIALOGS_CAVEAT = (
+    "Список взят внутренним методом веб-интерфейса «MessageDialogs.List» на /msg/service/ (раздел «Контакты/Диалоги»). "
+    "Метод не входит в публичное API Saby и может измениться. Список только читается: диалоги не помечаются "
+    "прочитанными, ничего не отправляется. Текст — начало последнего сообщения без оформления. "
+    "document.id — это id документа в Saby; для задач «На мне» он равен id из list_my_tasks."
+)
+CALENDAR_CAVEAT = (
+    "События взяты внутренним методом веб-интерфейса «EventAggregator.EventListDayDynamic» (страница «Календарь», "
+    "вид «Дни»). Метод не входит в публичное API Saby и может измениться. Время — по часам Saby (Москва, UTC+3). "
+    "Календарь включает подписки, например дежурства; mine показывает, что календарь принадлежит вам. "
+    "Ссылка собрана как opendoc.html?guid=<документ>, как у задач; у событий без документа её нет."
 )
 
 _READ_ONLY = ToolAnnotations(
@@ -518,6 +554,10 @@ class SabyConfig:
     @property
     def internal_url(self) -> str:
         return f"{self.base_url}/service/"
+
+    @property
+    def message_url(self) -> str:
+        return f"{self.base_url}/msg/service/"
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> SabyConfig:
@@ -976,7 +1016,11 @@ def person_name(value: Any) -> str | None:
 
 
 def task_row_view(
-    row: Mapping[str, Any], formats: Mapping[Any, Any], *, with_description: bool = False
+    row: Mapping[str, Any],
+    formats: Mapping[Any, Any],
+    *,
+    with_description: bool = False,
+    with_last_comment: bool = False,
 ) -> dict[str, Any] | None:
     """One row of «Задача.Список» as a compact task."""
 
@@ -1009,11 +1053,14 @@ def task_row_view(
         "state_code": processing.get("СостояниеКраткое") if isinstance(processing, dict) else None,
         "important": marks.get("Важный") if isinstance(marks, dict) and isinstance(marks.get("Важный"), bool) else None,
         "milestone": milestone_of(fields),
+        "folder": text_or_none(row.get("ПапкаДокументов.Название")),
         "subtasks": row.get("ЧислоПодзадач") if isinstance(row.get("ЧислоПодзадач"), int) else 0,
         "attachments": row.get("КоличествоВложений") if isinstance(row.get("КоличествоВложений"), int) else 0,
     }
     if with_description:
         view["description"] = text_or_none(description[:600] if isinstance(description, str) else None)
+    if with_last_comment:
+        view["last_comment"] = last_comment_of(fields, text_or_none(row.get("Лицо.Название")))
     return view
 
 
@@ -1168,6 +1215,354 @@ def parse_iso_day(value: str, label: str) -> date:
         raise ValueError(f"{label} must be a date as YYYY-MM-DD.") from None
 
 
+_MOMENT = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:([+-]\d{2})(?::?(\d{2}))?)?$"
+)
+
+
+def iso_moment(value: Any) -> str | None:
+    """«2026-12-07 11:54:57.734+03» or «2026-12-07T09:51:43» to «2026-12-07T11:54:57+03:00».
+
+    A value without an offset is on the Saby clock (Moscow, UTC+3).
+    """
+
+    if not isinstance(value, str):
+        return None
+    match = _MOMENT.match(value.strip())
+    if not match:
+        return None
+    day, clock, hours, minutes = match.groups()
+    return f"{day}T{clock}{hours or '+03'}:{minutes or '00'}"
+
+
+def clip(text: str | None, limit: int) -> str | None:
+    if text is None:
+        return None
+    if len(text) <= limit:
+        return text
+    return text[: max(limit - 1, 1)].rstrip() + "…"
+
+
+def _collect_rich_text(node: Any, parts: list[str]) -> None:
+    if isinstance(node, str):
+        parts.append(node)
+        return
+    if not isinstance(node, list):
+        return
+    tag = node[0] if node and isinstance(node[0], str) else None
+    for child in node[1:] if tag is not None else node:
+        if isinstance(child, dict):
+            continue
+        _collect_rich_text(child, parts)
+    if tag == "p":
+        parts.append(" ")
+
+
+def rich_text_plain(value: Any) -> str | None:
+    """Plain text of a Saby rich-text value, JSON like [["p", {...}, "text"]], or of a plain string."""
+
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.startswith("[["):
+            return " ".join(text.split()) or None
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return " ".join(text.split()) or None
+    parts: list[str] = []
+    _collect_rich_text(value, parts)
+    return " ".join("".join(parts).split()) or None
+
+
+def last_comment_of(fields: Mapping[str, Any], author: str | None) -> dict[str, Any] | None:
+    """The newest comment line of a task row (ПредыдущееСостояние) as the web list shows it.
+
+    The row carries only the time, a state code and the text. `author` is the row person, the name
+    the web page shows next to this text; Saby does not return the author of the text separately.
+    """
+
+    state = fields.get("ПредыдущееСостояние")
+    if not isinstance(state, dict):
+        return None
+    text = clip(rich_text_plain(state.get("Текст")), COMMENT_SNIPPET_CHARS)
+    at = iso_moment(state.get("Дата"))
+    if text is None and at is None:
+        return None
+    code = state.get("Состояние")
+    return {
+        "at": at,
+        "author": author,
+        "text": text,
+        "state_code": code if isinstance(code, int) and not isinstance(code, bool) else None,
+    }
+
+
+def check_range(value: int, low: int, high: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or value > high:
+        raise ValueError(f"{label} must be an integer from {low} to {high}.")
+    return value
+
+
+_NONE_ID = "00000000-0000-0000-0000-000000000000"
+
+
+def dialog_list_params(reestr: int, limit: int, cursor: Any) -> dict[str, Any]:
+    """Parameters of «MessageDialogs.List» as the web page «Контакты/Диалоги» sends them.
+
+    Paging: Навигация.Position is a record {cursor: <cursor of the last row>} with its own format
+    id f=1, the same shape as the task list. The list is sorted by the time of the last message,
+    newest first.
+    """
+
+    flt_fields: list[tuple[Any, str, Any]] = [
+        ({"n": "Массив", "t": "Число целое"}, "BindingChannels", [0]),
+        ("Логическое", "GetDefaultResponse", True),
+        ("Число целое", "beforeLimit", 0),
+        ("Логическое", "excludeThemeByMarkTags", False),
+        ("Логическое", "excludeThemeExternal", True),
+        ("Строка", "fromChanel", None),
+        ("Строка", "fromContact", None),
+        ("Строка", "fromDate", None),
+        ("Логическое", "fromDialogs", True),
+        ("Строка", "fromFolder", _NONE_ID),
+        ("Строка", "fromTags", None),
+        ("Строка", "fromTagsWithFolders", None),
+        ("Логическое", "getNextPosition", True),
+        ("Логическое", "groupExtMessages", True),
+        ("Логическое", "isSubFolders", True),
+        ("Логическое", "objectToViewModel", True),
+        ("Число целое", "period", 1),
+        ("Число целое", "reestr", reestr),
+        ("Строка", "search", None),
+        ("Строка", "searchChannels", None),
+        ("Логическое", "searchParamsAllMessages", False),
+        ("Логическое", "searchParamsAnyWord", False),
+        ("Логическое", "searchParamsExact", False),
+        ("Логическое", "searchParamsInBody", True),
+        ("Логическое", "searchParamsInHead", True),
+        ("Логическое", "searchParamsWithDeleted", False),
+        ("Строка", "searchPersons", None),
+        ("Логическое", "textToViewModel", True),
+        ("Логическое", "themeExternalOnly", False),
+        ("Логическое", "themesWithThread", False),
+        ("Логическое", "themesWithTopic", False),
+        ("Строка", "toDate", None),
+        ("Логическое", "unescapeDocumentName", True),
+    ]
+    position: Any = None
+    if cursor:
+        position = {
+            "d": [cursor],
+            "s": [_field("JSON-объект", "cursor")],
+            "_type": "record",
+            "f": 1,
+        }
+    return {
+        "Фильтр": {
+            "d": [value for _t, _n, value in flt_fields],
+            "s": [_field(t, n) for t, n, _v in flt_fields],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": None,
+        "Навигация": {
+            "d": ["forward", True, limit, position],
+            "s": [
+                _field("Строка", "Direction"),
+                _field("Логическое", "HasMore"),
+                _field("Число целое", "Limit"),
+                _field("Запись" if position else "Строка", "Position"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+        "ДопПоля": [],
+    }
+
+
+def next_dialog_cursor(result: Mapping[str, Any], rows: list[Mapping[str, Any]]) -> Any:
+    """The `nextPosition` Saby returns in the meta record, or else the cursor of the last row."""
+
+    meta = result.get("m")
+    if isinstance(meta, dict) and isinstance(meta.get("d"), list) and meta["d"]:
+        first = meta["d"][0]
+        if isinstance(first, list) and first and isinstance(first[0], dict):
+            return first[0]
+    for row in reversed(rows):
+        cursor = row.get("cursor")
+        if isinstance(cursor, dict) and cursor:
+            return cursor
+    return None
+
+
+def dialog_total_unread(result: Mapping[str, Any]) -> int | None:
+    meta = result.get("r")
+    if not isinstance(meta, dict) or not isinstance(meta.get("s"), list) or not isinstance(meta.get("d"), list):
+        return None
+    names = [str(col.get("n")) for col in meta["s"] if isinstance(col, dict)]
+    if "total_unread" not in names or len(meta["d"]) <= names.index("total_unread"):
+        return None
+    value = meta["d"][names.index("total_unread")]
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def dialog_view(row: Mapping[str, Any], *, base_url: str, snippet_chars: int) -> dict[str, Any] | None:
+    """One row of «MessageDialogs.List» as a compact dialog."""
+
+    theme = text_or_none(row.get("theme"))
+    if theme is None:
+        return None
+    names = [name.strip() for name in as_list(row.get("themeParticipantsNames")) if isinstance(name, str) and name.strip()]
+    count = row.get("themeParticipantsCount")
+    unread = row.get("themeUnreadCount")
+    files = row.get("messageFiles")
+    file_count = len(files["d"]) if isinstance(files, dict) and isinstance(files.get("d"), list) else 0
+    document: dict[str, Any] | None = None
+    doc_name = text_or_none(row.get("documentName"))
+    link = text_or_none(row.get("documentLink"))
+    if doc_name or link:
+        doc_id = row.get("documentId")
+        document = {
+            "id": str(doc_id) if isinstance(doc_id, int) and not isinstance(doc_id, bool) else None,
+            "name": clip(doc_name, 200),
+            "url": (base_url + link) if link and link.startswith("/") else link,
+        }
+    text = clip(rich_text_plain(row.get("messageText")), snippet_chars)
+    return {
+        "id": theme,
+        "type": text_or_none(row.get("themeType")),
+        "title": clip(text_or_none(row.get("themeTitle")), 200),
+        "unread": unread if isinstance(unread, int) and not isinstance(unread, bool) else 0,
+        "updated": iso_moment(row.get("themeDatetime")),
+        "participants": {
+            "count": count if isinstance(count, int) and not isinstance(count, bool) else len(names),
+            "names": names[:6],
+        },
+        "last_message": {
+            "at": iso_moment(row.get("messageDatetime")),
+            "author": text_or_none(row.get("messagePersonName")),
+            "outgoing": row.get("messageIsOutgoing") is True,
+            "text": text,
+            "files": file_count,
+        },
+        "important": row.get("isImportant") is True,
+        "document": document,
+    }
+
+
+def saby_day_key(day: date) -> int:
+    return day.year * 10000 + day.month * 100 + day.day
+
+
+def calendar_list_params(first_day: date, days: int) -> dict[str, Any]:
+    """Parameters of «EventAggregator.EventListDayDynamic» as the web page «Календарь» sends them.
+
+    The page window is a record {limit, position, direction}: `limit` days from `position`
+    (a day as the number YYYYMMDD) going `forward`. ShiftMinutes is the clock of the answer.
+    """
+
+    return {
+        "Фильтр": {
+            "d": [
+                CALENDAR_SHIFT_MINUTES,
+                False,
+                {
+                    "d": [days, saby_day_key(first_day), "forward"],
+                    "s": [_field("Число целое", "limit"), _field("Число целое", "position"), _field("Строка", "direction")],
+                    "_type": "record",
+                    "f": 1,
+                },
+                False,
+                None,
+            ],
+            "s": [
+                _field("Число целое", "ShiftMinutes"),
+                _field("Логическое", "calendar_new_load"),
+                _field("Запись", "dynamicColumnsData"),
+                _field("Логическое", "excludeHolidays"),
+                _field("Строка", "person"),
+            ],
+            "_type": "record",
+            "f": 0,
+        },
+        "Сортировка": None,
+        "Навигация": {
+            "d": [False, 1, -1],
+            "s": [_field("Логическое", "ЕстьЕще"), _field("Число целое", "РазмерСтраницы"), _field("Число целое", "Страница")],
+            "_type": "record",
+            "f": 0,
+        },
+        "ДопПоля": [],
+    }
+
+
+def decode_rows(value: Any, formats: Mapping[Any, Any]) -> list[dict[str, Any]]:
+    """Rows of a nested Saby recordset as dicts. A later recordset may name its schema only by `f`."""
+
+    if not isinstance(value, dict) or not isinstance(value.get("d"), list):
+        return []
+    schema = value.get("s")
+    if not isinstance(schema, list):
+        schema = formats.get(value.get("f"))
+    if not isinstance(schema, list):
+        return []
+    names = [str(col.get("n")) for col in schema if isinstance(col, dict)]
+    return [dict(zip(names, row)) for row in value["d"] if isinstance(row, list)]
+
+
+def calendar_events(result: Any) -> tuple[list[str], list[tuple[str, bool, dict[str, Any]]]]:
+    """Days and (day, all_day, event fields) of an «EventListDayDynamic» answer."""
+
+    if not isinstance(result, dict) or not isinstance(result.get("d"), list) or not isinstance(result.get("s"), list):
+        raise SabyApiError("Saby calendar result has no rows and columns.")
+    formats = collect_formats(result)
+    days: list[str] = []
+    events: list[tuple[str, bool, dict[str, Any]]] = []
+    for grid_row in decode_rows(result, formats):
+        for day_row in decode_rows(grid_row.get("dynamicColumnsData"), formats):
+            key = day_row.get("key")
+            if isinstance(key, bool) or not isinstance(key, int):
+                continue
+            day_text = f"{key // 10000:04d}-{key // 100 % 100:02d}-{key % 100:02d}"
+            days.append(day_text)
+            for name, all_day in (("hourEvents", False), ("dayEvents", True)):
+                for event in decode_rows(day_row.get(name), formats):
+                    events.append((day_text, all_day, event))
+    return days, events
+
+
+def event_view(fields: Mapping[str, Any], day: str, all_day: bool, *, base_url: str) -> dict[str, Any]:
+    """One calendar event as a compact record."""
+
+    title = first_line(fields.get("ТекстБезРегламента"))
+    for key in ("description_line_1", "description_line_2", "description_line_3", "description_line_4"):
+        title = title or first_line(fields.get(key))
+    title = title or text_or_none(fields.get("НазваниеКалендаря"))
+    data = fields.get("DataObject") if isinstance(fields.get("DataObject"), dict) else {}
+    info = [item for item in as_list(data.get("ParticipantsInfo")) if isinstance(item, dict)]
+    names = [name for name in (text_or_none(item.get("FullName")) for item in info) if name]
+    count = data.get("ParticipantCount")
+    add_info = fields.get("AddInfo") if isinstance(fields.get("AddInfo"), dict) else {}
+    guid = text_or_none(fields.get("Документ.ИдентификаторДокумента")) or text_or_none(fields.get("ИдентификаторДокумента"))
+    return {
+        "id": text_or_none(fields.get("event_uuid")) or text_or_none(fields.get("ExtId")),
+        "day": day,
+        "title": clip(title, 200),
+        "start": iso_moment(fields.get("ДатаНачала")),
+        "end": iso_moment(fields.get("ДатаОкончания")),
+        "all_day": all_day or fields.get("is_full_day") is True,
+        "type": text_or_none(fields.get("ТипДокумента.Название")) or text_or_none(fields.get("ТипСобытия")),
+        "calendar": text_or_none(fields.get("НазваниеКалендаря")),
+        "mine": add_info.get("auth_person_is_calendar_owner") is True,
+        "organizer": text_or_none(fields.get("Автор.Название")),
+        "is_organizer": fields.get("IsAuthor") is True,
+        "participants": {
+            "count": count if isinstance(count, int) and not isinstance(count, bool) else len(names),
+            "names": names[:10],
+        },
+        "url": f"{base_url}/opendoc.html?guid={guid}&client=3" if guid else None,
+    }
+
 
 class SabyClient:
     def __init__(
@@ -1264,6 +1659,9 @@ class SabyClient:
         milestone: str | None = None,
         include_all: bool = True,
         with_description: bool = False,
+        folder: str | None = None,
+        with_last_comment: bool = False,
+        commented_since: str | None = None,
     ) -> dict[str, Any]:
         """All tasks «На мне» with their milestone, from the internal «Задача.Список».
 
@@ -1277,8 +1675,13 @@ class SabyClient:
             check_limit(limit)
         wanted_status = status.strip().casefold() if isinstance(status, str) and status.strip() else None
         wanted_milestone = milestone.strip().casefold() if isinstance(milestone, str) and milestone.strip() else None
+        wanted_folder = folder.strip().casefold() if isinstance(folder, str) and folder.strip() else None
+        since_day = parse_since(commented_since).isoformat() if isinstance(commented_since, str) and commented_since.strip() else None
+        show_comment = with_last_comment or since_day is not None
         try:
-            fetched, pages, complete = self._fetch_task_rows(with_description=with_description)
+            fetched, pages, complete = self._fetch_task_rows(
+                with_description=with_description, with_last_comment=show_comment
+            )
         except SabyAuthError:
             raise
         except SabyApiError as exc:
@@ -1297,6 +1700,13 @@ class SabyClient:
             mile = task.get("milestone")
             if wanted_milestone and not (mile and wanted_milestone in str(mile["name"]).casefold()):
                 continue
+            if wanted_folder and wanted_folder not in str(task.get("folder") or "").casefold():
+                continue
+            if since_day is not None:
+                comment = task.get("last_comment")
+                stamp = comment.get("at") if isinstance(comment, dict) else None
+                if not stamp or stamp[:10] < since_day:
+                    continue
             tasks.append(task)
         has_more = False
         if not include_all and len(tasks) > limit:
@@ -1311,6 +1721,10 @@ class SabyClient:
                 )
                 entry["tasks"] += 1
         with_milestone = sum(1 for task in tasks if task.get("milestone"))
+        folders: dict[str, int] = {}
+        for task in tasks:
+            name = task.get("folder") or NO_FOLDER
+            folders[name] = folders.get(name, 0) + 1
         return {
             "tasks": tasks,
             "count": len(tasks),
@@ -1318,6 +1732,7 @@ class SabyClient:
             "with_milestone": with_milestone,
             "without_milestone": len(tasks) - with_milestone,
             "milestones": sorted(by_milestone.values(), key=lambda item: (str(item["date"]), item["name"])),
+            "folders": folders,
             "complete": complete,
             "has_more": has_more or not complete,
             "pages_read": pages,
@@ -1326,7 +1741,9 @@ class SabyClient:
             "caveat": INTERNAL_CAVEAT,
         }
 
-    def _fetch_task_rows(self, *, with_description: bool) -> tuple[list[dict[str, Any]], int, bool]:
+    def _fetch_task_rows(
+        self, *, with_description: bool, with_last_comment: bool = False
+    ) -> tuple[list[dict[str, Any]], int, bool]:
         """Read «Задача.Список» page by page until Saby says there is nothing more."""
 
         tasks: list[dict[str, Any]] = []
@@ -1340,7 +1757,9 @@ class SabyClient:
             rows = [dict(zip(columns, row)) for row in raw_rows]
             added = 0
             for row in rows:
-                view = task_row_view(row, formats, with_description=with_description)
+                view = task_row_view(
+                    row, formats, with_description=with_description, with_last_comment=with_last_comment
+                )
                 if view is None or view["id"] in seen:
                     continue
                 seen.add(view["id"])
@@ -1434,6 +1853,123 @@ class SabyClient:
             "truncated_days": truncated_days,
             "requests": requests_made,
             "api": {"method": MILESTONE_LIST_METHOD, "folder": folder, "name_contains": name_contains},
+        }
+
+    def list_unread_dialogs(
+        self,
+        limit: int = 30,
+        unread_only: bool = True,
+        snippet_chars: int = DEFAULT_SNIPPET_CHARS,
+    ) -> dict[str, Any]:
+        """Dialogs and chats from «Контакты/Диалоги», newest first, unread ones by default.
+
+        Read-only: «MessageDialogs.List» only lists. It does not mark anything as read. The page
+        asks for 20 rows; further pages continue from the cursor Saby returns, up to `limit` rows.
+        """
+
+        limit = check_range(limit, 1, MAX_DIALOGS, "limit")
+        snippet_chars = check_range(snippet_chars, 20, MAX_SNIPPET_CHARS, "snippet_chars")
+        reestr = DIALOG_REESTR_UNREAD if unread_only else DIALOG_REESTR_ALL
+        dialogs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        cursor: Any = None
+        total_unread: int | None = None
+        pages = 0
+        complete = False
+        has_more = False
+        for pages in range(1, MAX_DIALOG_PAGES + 1):
+            result = self.call(DIALOG_LIST_METHOD, dialog_list_params(reestr, DIALOG_PAGE_SIZE, cursor))
+            columns, raw_rows, more = recordset_rows(result)
+            rows = [dict(zip(columns, row)) for row in raw_rows]
+            if total_unread is None:
+                total_unread = dialog_total_unread(result)
+            added = 0
+            for row in rows:
+                view = dialog_view(row, base_url=self.config.base_url, snippet_chars=snippet_chars)
+                if view is None or view["id"] in seen:
+                    continue
+                if unread_only and view["unread"] < 1:
+                    continue
+                seen.add(view["id"])
+                if len(dialogs) >= limit:
+                    has_more = True
+                    break
+                dialogs.append(view)
+                added += 1
+            if has_more:
+                break
+            if not has_more_rows(more):
+                complete = True
+                break
+            next_cursor = next_dialog_cursor(result, rows)
+            if not rows or not next_cursor or next_cursor == cursor or added == 0:
+                break
+            cursor = next_cursor
+        if not complete and not has_more:
+            has_more = True
+        return {
+            "dialogs": dialogs,
+            "count": len(dialogs),
+            "unread_dialogs_total": total_unread,
+            "unread_only": unread_only,
+            "complete": complete,
+            "has_more": has_more,
+            "pages_read": pages,
+            "api": {"method": DIALOG_LIST_METHOD, "service": "/msg/service/", "page_size": DIALOG_PAGE_SIZE},
+            "caveat": DIALOGS_CAVEAT,
+        }
+
+    def list_calendar_events(
+        self,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        only_mine: bool = False,
+    ) -> dict[str, Any]:
+        """Calendar events of the signed-in user for one day or a range (up to 31 days), default today."""
+
+        today = datetime.now(SABY_TZ).date()
+        start = parse_iso_day(date_from, "date_from") if isinstance(date_from, str) and date_from.strip() else today
+        end = parse_iso_day(date_to, "date_to") if isinstance(date_to, str) and date_to.strip() else start
+        if end < start:
+            raise ValueError("date_to must not be earlier than date_from.")
+        total_days = (end - start).days + 1
+        if total_days > MAX_CALENDAR_DAYS:
+            raise ValueError(f"The range is at most {MAX_CALENDAR_DAYS} days.")
+        events: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        returned_days: set[str] = set()
+        calls = 0
+        day = start
+        while day <= end:
+            span = min(CALENDAR_CHUNK_DAYS, (end - day).days + 1)
+            result = self.call(CALENDAR_LIST_METHOD, calendar_list_params(day, span))
+            calls += 1
+            chunk_days, chunk_events = calendar_events(result)
+            returned_days.update(chunk_days)
+            for event_day, all_day, fields in chunk_events:
+                view = event_view(fields, event_day, all_day, base_url=self.config.base_url)
+                if only_mine and not view["mine"]:
+                    continue
+                key = (view["id"], view["day"], view["start"], view["title"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                events.append(view)
+            day += timedelta(days=span)
+        events.sort(key=lambda item: (item["day"], not item["all_day"], item["start"] or "", item["title"] or ""))
+        by_day: dict[str, int] = {}
+        for item in events:
+            by_day[item["day"]] = by_day.get(item["day"], 0) + 1
+        return {
+            "from": start.isoformat(),
+            "to": end.isoformat(),
+            "events": events,
+            "count": len(events),
+            "by_day": by_day,
+            "only_mine": only_mine,
+            "complete": len(returned_days) >= total_days,
+            "api": {"method": CALENDAR_LIST_METHOD, "requests": calls, "days_per_request": CALENDAR_CHUNK_DAYS},
+            "caveat": CALENDAR_CAVEAT,
         }
 
     def list_my_tasks_legacy(self, status: str | None = None, limit: int | None = 20) -> dict[str, Any]:
@@ -1689,6 +2225,8 @@ class SabyClient:
             headers["X-SBISSessionID"] = session_id
         if method in AUTH_METHODS:
             url = self.config.auth_url
+        elif method == DIALOG_LIST_METHOD:
+            url = self.config.message_url
         elif method in INTERNAL_METHODS:
             url = self.config.internal_url
         else:
@@ -1930,12 +2468,13 @@ mcp = MCPServer(
     "saby-tasks",
     instructions=(
         "Read-only view of the signed-in employee's tasks on online.saby.ru (Saby, formerly SBIS). "
-        "No tool creates, edits, closes, or reassigns a task. "
+        "No tool creates, edits, closes, or reassigns a task, and none sends or marks a message as read. "
+        "Besides tasks, list_unread_dialogs shows unread dialogs and list_calendar_events shows calendar events. "
         "If a task tool says an SMS code is required, ask the user for the digits and call "
         "confirm_auth_code. Do not invent a code. send_auth_code sends the SMS again. "
         "auth_status does not call Saby. Never print or ask for the password or the session id."
     ),
-    version="0.2.0",
+    version="0.3.0",
 )
 
 
@@ -2016,6 +2555,9 @@ def list_my_tasks(
     milestone: str | None = None,
     include_all: bool = True,
     with_description: bool = False,
+    folder: str | None = None,
+    with_last_comment: bool = False,
+    commented_since: str | None = None,
 ) -> dict[str, Any]:
     """All tasks from the signed-in user's Saby inbox «Задачи/На мне», each with its milestone (веха).
 
@@ -2023,12 +2565,17 @@ def list_my_tasks(
     `complete: true` when the last page was read. With include_all=false the first `limit` (1..50)
     matching tasks are returned. Each task has id, number, title (first line of the text),
     created, deadline, overdue, person, workflow, stage, stage_since, responsible, state_code,
-    important, milestone {name, date, count} or null, subtasks, attachments. The result also lists
-    the milestones found with a task count and how many tasks have none.
+    important, milestone {name, date, count} or null, folder, subtasks, attachments. The result also lists
+    the milestones found with a task count, how many tasks have none, and `folders`, the task count per
+    folder («Мержи», «Ревью кода», «На приемке» ...; «(без папки)» is the root of «Входящие»).
 
     `status` keeps tasks whose stage or workflow name contains the text (case-insensitive), for
     example «приёмк». `milestone` keeps tasks whose milestone name contains the text, for example
-    «26.6204». `with_description` adds the first 600 characters of the task text.
+    «26.6204». `with_description` adds the first 600 characters of the task text. `folder` keeps tasks
+    whose Saby folder name contains the text, for example «Мержи». `with_last_comment` adds
+    `last_comment` {at, author, text (first 200 characters), state_code}, the newest line of the task as the
+    web list shows it; `author` is the row person. `commented_since` (YYYY-MM-DD or DD.MM.YYYY) keeps tasks
+    whose last comment is on or after that day and turns `last_comment` on.
 
     The list comes from the internal method «Задача.Список» that the Saby web page uses. If it
     fails, the public СБИС.СписокЗадач is used and there are no milestones
@@ -2044,7 +2591,63 @@ def list_my_tasks(
         milestone=milestone,
         include_all=include_all,
         with_description=with_description,
+        folder=folder,
+        with_last_comment=with_last_comment,
+        commented_since=commented_since,
     )
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="List unread Saby dialogs",
+)
+@_guard
+def list_unread_dialogs(
+    limit: int = 30,
+    unread_only: bool = True,
+    snippet_chars: int = DEFAULT_SNIPPET_CHARS,
+) -> dict[str, Any]:
+    """Unread dialogs and chats of the signed-in user from Saby «Контакты/Диалоги», newest first.
+
+    Each dialog has id, type, title, unread (count of unread messages), updated, participants {count, names},
+    last_message {at, author, outgoing, text (first `snippet_chars` characters, default 200), files},
+    important and document {id, name, url} or null for a dialog linked to a task or another document
+    (for a task assigned to the user, document.id equals the task id of list_my_tasks). `unread_dialogs_total` is the number Saby shows
+    on the page. `limit` is 1..100 (default 30). With unread_only=false the newest dialogs are listed
+    whether read or not.
+
+    Read-only: this does not mark anything as read and sends nothing. The list comes from the internal
+    method «MessageDialogs.List» of the web page. If Saby asks for an SMS code, ask the user for the
+    digits and call confirm_auth_code. Do not invent a code.
+    """
+
+    return get_client().list_unread_dialogs(limit=limit, unread_only=unread_only, snippet_chars=snippet_chars)
+
+
+@mcp.tool(
+    annotations=_READ_ONLY,
+    structured_output=False,
+    title="List Saby calendar events",
+)
+@_guard
+def list_calendar_events(
+    date_from: str | None = None,
+    date_to: str | None = None,
+    only_mine: bool = False,
+) -> dict[str, Any]:
+    """Calendar events of the signed-in user for a day or a range of up to 31 days. Default is today.
+
+    `date_from` and `date_to` are YYYY-MM-DD; with only `date_from` the answer is that one day. Each event has
+    id, day, title, start and end (ISO, Moscow time), all_day, type (for example «Совещание»), calendar,
+    mine (the calendar is the user's own, not a subscription), organizer, is_organizer,
+    participants {count, names (up to 10)} and url. only_mine=true drops events of subscribed calendars.
+
+    Read-only. The list comes from the internal method «EventAggregator.EventListDayDynamic» of the web page.
+    If Saby asks for an SMS code, ask the user for the digits and call confirm_auth_code.
+    """
+
+    return get_client().list_calendar_events(date_from=date_from, date_to=date_to, only_mine=only_mine)
 
 
 @mcp.tool(
